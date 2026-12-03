@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import logging
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
-from pipelines_v2.storage.finalization import validate_completion
+from pipelines_v2.storage.finalization import IntegrityError, validate_completion
 from pipelines_v2.core.provenance import compare_provenance, resolve_for_runner
 from pipelines_v2.core.types import SpecValidationError, stable_hash, utc_now_iso
 from pipelines_v2.data.datasets import CaseSet, Dataset, LabelPredicate, LabelSet
@@ -135,15 +136,6 @@ class WorkflowOrchestrator:
             run_id,
             len(ordered_steps),
         )
-        self._emit_progress(
-            WorkflowProgressEvent(
-                run_id=run_id,
-                workflow_name=workflow.name,
-                status="running",
-                stage="started",
-                message=f"workflow started with {len(ordered_steps)} steps",
-            )
-        )
         catalog = self._workflow_catalog()
         existing_step_records: dict[str, WorkflowStepRecord] = {}
         reusable_step_records: dict[str, WorkflowStepRecord] = {}
@@ -212,6 +204,18 @@ class WorkflowOrchestrator:
                     record.step_name: record for record in catalog.list_workflow_steps(reuse_from_run_id)
                 }
 
+        # Emit the started event only after validation. An invalid invocation
+        # must leave the progress snapshot of an existing run unchanged.
+        self._emit_progress(
+            WorkflowProgressEvent(
+                run_id=run_id,
+                workflow_name=workflow.name,
+                status="running",
+                stage="started",
+                message=f"workflow started with {len(ordered_steps)} steps",
+            )
+        )
+
         results: dict[str, Any] = {}
         pending = set(step_by_name)
         running: dict[Future[Any], tuple[str, ...]] = {}
@@ -219,8 +223,24 @@ class WorkflowOrchestrator:
 
         first_failure: Exception | None = None
         failed_steps: set[str] = set()
+        # Steps that started in this invocation and have no terminal step record yet.
+        in_flight: set[str] = set()
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool, self._fail_run_on_scheduler_abort(
+            pool=pool,
+            catalog=catalog,
+            workflow=workflow,
+            run_id=run_id,
+            workflow_hash=workflow_hash,
+            workflow_spec_hash=workflow_spec_hash,
+            workflow_started_at=workflow_started_at,
+            parent_run_id=parent_run_id,
+            step_by_name=step_by_name,
+            step_index_by_name=step_index_by_name,
+            step_started_at=step_started_at,
+            in_flight=in_flight,
+            results=results,
+        ):
             while pending or running:
                 progress_made = False
 
@@ -254,6 +274,7 @@ class WorkflowOrchestrator:
                         if _should_inline_transform_step(step):
                             started_at = utc_now_iso()
                             _LOG.info("step starting name=%s runner=%s mode=inline_transform", step.name, step.runner)
+                            in_flight.add(step.name)
                             self._emit_progress(
                                 WorkflowProgressEvent(
                                     run_id=run_id,
@@ -305,6 +326,7 @@ class WorkflowOrchestrator:
                                             finished_at=utc_now_iso(),
                                         )
                                     )
+                                in_flight.discard(step.name)
                                 break
                             pending.remove(step.name)
                             progress_made = True
@@ -341,6 +363,7 @@ class WorkflowOrchestrator:
                                         finished_at=utc_now_iso(),
                                     )
                                 )
+                            in_flight.discard(step.name)
                             continue
                         if catalog is not None:
                             candidates = []
@@ -376,7 +399,14 @@ class WorkflowOrchestrator:
                                     _LOG.info("step reuse rejected name=%s reasons=%s expected=%s actual=%s",
                                               step.name, decision.reasons, decision.expected_identity, decision.actual_identity)
                                     continue
-                                if not validate_completion(manifest, store=store, legacy_policy="read_only"):
+                                try:
+                                    completion_valid = validate_completion(manifest, store=store, legacy_policy="read_only")
+                                except (IntegrityError, OSError) as exc:
+                                    # A missing or corrupt payload disqualifies this candidate only.
+                                    _LOG.warning("step reuse rejected name=%s artifact_id=%s reason=%s",
+                                                 step.name, manifest.artifact_id, exc)
+                                    continue
+                                if not completion_valid:
                                     continue
                                 results[step.name] = artifact_from_manifest(manifest, store=store)
                                 now = utc_now_iso()
@@ -428,6 +458,7 @@ class WorkflowOrchestrator:
                             step_started_at[step.name] = started_at
                         else:
                             step_started_at[step.name] = utc_now_iso()
+                        in_flight.add(step.name)
                         _LOG.info("step starting name=%s runner=%s spec_kind=%s", step.name, step.runner, step.spec.kind)
                         self._emit_progress(
                             WorkflowProgressEvent(
@@ -590,6 +621,7 @@ class WorkflowOrchestrator:
                                         runtime_app_id=_manifest_runtime_app_id(manifest),
                                     )
                                 )
+                            in_flight.discard(step_name)
                     except Exception as exc:
                         for step_name in step_names:
                             _LOG.exception("step failed name=%s runner=%s", step_name, step_by_name[step_name].runner)
@@ -628,6 +660,7 @@ class WorkflowOrchestrator:
                                         runtime_app_id=getattr(exc, "runtime_app_id", None),
                                     )
                                 )
+                            in_flight.discard(step_name)
                         if first_failure is None:
                             first_failure = exc
 
@@ -743,6 +776,109 @@ class WorkflowOrchestrator:
             return
         self.progress_sink.emit(event)
 
+    @contextlib.contextmanager
+    def _fail_run_on_scheduler_abort(
+        self,
+        *,
+        pool: ThreadPoolExecutor,
+        catalog: Any | None,
+        workflow: WorkflowSpec,
+        run_id: str,
+        workflow_hash: str,
+        workflow_spec_hash: str,
+        workflow_started_at: str,
+        parent_run_id: str | None,
+        step_by_name: Mapping[str, Any],
+        step_index_by_name: Mapping[str, int],
+        step_started_at: Mapping[str, str],
+        in_flight: set[str],
+        results: Mapping[str, Any],
+    ) -> Iterator[None]:
+        """Record a terminal failed state when an exception escapes the scheduling loop.
+
+        The original exception always propagates. Each write is best effort.
+        """
+        try:
+            yield
+        except BaseException as exc:
+            # Cancel the futures that did not start. The pool exit waits for the steps that already run.
+            pool.shutdown(wait=False, cancel_futures=True)
+            error = _scheduler_abort_error(exc)
+            finished_at = utc_now_iso()
+            _LOG.error("workflow aborted name=%s run_id=%s error=%s", workflow.name, run_id, error)
+            if catalog is not None:
+                _best_effort(
+                    "record the failed workflow run",
+                    lambda: catalog.record_workflow_run(
+                        WorkflowRunRecord(
+                            run_id=run_id,
+                            workflow_name=workflow.name,
+                            workflow_hash=workflow_hash,
+                            workflow_spec_hash=workflow_spec_hash,
+                            workflow_payload=workflow.to_dict(),
+                            status="failed",
+                            started_at=workflow_started_at,
+                            parent_run_id=parent_run_id,
+                            finished_at=finished_at,
+                            error=error,
+                        )
+                    ),
+                )
+            for step_name in sorted(in_flight):
+                step = step_by_name[step_name]
+                _best_effort(
+                    f"emit the failed progress event for step {step_name!r}",
+                    lambda: self._emit_progress(
+                        WorkflowProgressEvent(
+                            run_id=run_id,
+                            workflow_name=workflow.name,
+                            step_name=step_name,
+                            step_index=step_index_by_name[step_name],
+                            runner=step.runner,
+                            spec_kind=step.spec.kind,
+                            status="failed",
+                            stage="failed",
+                            message=f"workflow aborted: {error}",
+                        )
+                    ),
+                )
+                if catalog is not None:
+                    _best_effort(
+                        f"record the failed workflow step {step_name!r}",
+                        lambda: catalog.record_workflow_step(
+                            WorkflowStepRecord(
+                                run_id=run_id,
+                                workflow_hash=workflow_hash,
+                                workflow_step_key=f"{workflow_hash}.{step_name}",
+                                step_name=step_name,
+                                step_index=step_index_by_name[step_name],
+                                runner=step.runner,
+                                status="failed",
+                                step_semantic_hash=step.semantic_hash(),
+                                step_spec_hash=step.spec_hash(),
+                                input_artifact_refs=tuple(
+                                    _input_artifact_ids_from_results(step, results, strict=False)
+                                ),
+                                started_at=step_started_at.get(step_name, finished_at),
+                                finished_at=finished_at,
+                                runtime_app_id=None,
+                            )
+                        ),
+                    )
+            _best_effort(
+                "emit the failed workflow progress event",
+                lambda: self._emit_progress(
+                    WorkflowProgressEvent(
+                        run_id=run_id,
+                        workflow_name=workflow.name,
+                        status="failed",
+                        stage="failed",
+                        message=error,
+                    )
+                ),
+            )
+            raise
+
     def _runner_progress_callback(
         self,
         *,
@@ -827,6 +963,20 @@ class WorkflowOrchestrator:
                 )
 
         return _callback
+
+
+def _scheduler_abort_error(exc: BaseException) -> str:
+    if not isinstance(exc, Exception):
+        return f"workflow interrupted before completion ({type(exc).__name__})"
+    return str(exc) or type(exc).__name__
+
+
+def _best_effort(description: str, action: Callable[[], Any]) -> None:
+    """Run one failure-recording write. Log its error so that the original exception still propagates."""
+    try:
+        action()
+    except Exception:
+        _LOG.exception("workflow abort handling could not %s", description)
 
 
 def _resolve_step_refs(value: Any, results: Mapping[str, Any]) -> Any:

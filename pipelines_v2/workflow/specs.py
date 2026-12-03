@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -9,6 +10,9 @@ from typing import Any, ClassVar
 from pipelines_v2.core.types import SpecValidationError, stable_hash, to_semantic_primitive
 from pipelines_v2.operations import operation_spec_from_dict
 from pipelines_v2.runtime import ExecutionPlan
+
+# Catalogs and progress stores use the step name as a file name.
+_STEP_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +54,12 @@ class WorkflowStep:
     def __post_init__(self) -> None:
         if not self.name.strip():
             raise SpecValidationError("WorkflowStep name cannot be empty")
+        if _STEP_NAME_PATTERN.fullmatch(self.name) is None:
+            raise SpecValidationError(
+                f"WorkflowStep name {self.name!r} is not a valid step name. Use 1 to 200 characters from "
+                "letters, digits, '_', '-', and '.'. Start with a letter, a digit, or '_'. "
+                "A step name is also a file name, so '/' and other path characters are not permitted."
+            )
         if not self.runner.strip():
             raise SpecValidationError(f"WorkflowStep {self.name!r} requires a runner")
         if self.description is not None:
