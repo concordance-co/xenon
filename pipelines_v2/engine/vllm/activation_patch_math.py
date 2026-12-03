@@ -78,6 +78,20 @@ def compute_section_state(
     }
 
 
+def token_coeff_max_abs(
+    section: torch.Tensor,
+    *,
+    mean: torch.Tensor,
+    safe_scale: torch.Tensor,
+    selected_rows: torch.Tensor,
+) -> list[float]:
+    """Return, for each selected component, the largest absolute token coefficient."""
+    if selected_rows.numel() == 0 or section.shape[0] == 0:
+        return []
+    token_coeff = ((section - mean) / safe_scale) @ selected_rows.T
+    return token_coeff.abs().amax(dim=0).detach().cpu().tolist()
+
+
 def summarize_subspace_patch(
     *,
     original_section: torch.Tensor,
@@ -87,6 +101,13 @@ def summarize_subspace_patch(
     selected_rows: torch.Tensor,
     strength: float,
 ) -> dict[str, Any]:
+    """Summarize a subspace patch.
+
+    ``selected_coeff_before`` and ``selected_coeff_after`` are coefficients of
+    the span mean. A span-mean edit can zero them and leave a component in
+    each token. The ``selected_token_coeff_max_abs_*`` fields report the
+    largest token coefficient for each component.
+    """
     before = compute_section_state(
         original_section,
         mean=mean,
@@ -110,6 +131,13 @@ def summarize_subspace_patch(
         "selected_proj_norm_before": float(before["selected_proj_norm"]),
         "selected_coeff_before": before["selected_coeff"].detach().cpu().tolist(),
         "selected_coeff_after": after["selected_coeff"].detach().cpu().tolist(),
+        "selected_coeff_scope": "span_mean",
+        "selected_token_coeff_max_abs_before": token_coeff_max_abs(
+            original_section, mean=mean, safe_scale=safe_scale, selected_rows=selected_rows
+        ),
+        "selected_token_coeff_max_abs_after": token_coeff_max_abs(
+            patched_section, mean=mean, safe_scale=safe_scale, selected_rows=selected_rows
+        ),
         "selected_component_count": int(selected_rows.shape[0]),
         "strength": float(strength),
     }
@@ -152,6 +180,15 @@ def apply_subspace_operator(
     match_projected_norm: bool = True,
     rowwise: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Apply one subspace operator to the selected token rows.
+
+    ``rowwise=False`` (static application) computes one edit from the mean of
+    the selected rows and adds that same edit to each row. For ``project_out``,
+    ``swap_components`` and ``random_control`` this removes or replaces the
+    component of the span mean; each token keeps its deviation from that mean.
+    ``rowwise=True`` (``every_token`` application) computes the edit for each
+    row from that row.
+    """
     operator_name = operator_from_mode_id(int(operator)) if isinstance(operator, int) else str(operator)
     if not query_positions:
         return hidden_states, {"status": "skipped", "reason": "no_query_positions", "operator": operator_name}
@@ -356,4 +393,5 @@ __all__ = [
     "operator_from_mode_id",
     "operator_mode_id",
     "summarize_subspace_patch",
+    "token_coeff_max_abs",
 ]

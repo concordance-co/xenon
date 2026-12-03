@@ -38,12 +38,21 @@ Current execution support:
   - `LabelFieldsSpec`
   - `TransformSpec`
   - `ReportSpec`
+  - `MAttrSpec` for the isolated official GPT-2/IOI attribution smoke;
+    see [MAttr](MATTR.md).
   - `ActivationPatchSpec` as a nested patch recipe
 
 Current engine support:
 
 - `ToyEngine`: local deterministic test engine
 - `VLLMEngine`: real capture / generation / patched-generation engine
+- `TorchEngine`: offline GPT-2 CPU capture, target logprobs, residual edits and
+  differentiable forwards; see [local steering](TORCH_ENGINE.md).
+- `NativeTorchEngine`: selected GPT-2 head and Qwen3 SwiGLU coordinates,
+  captures and edits; see [native sites](NATIVE_SITES.md).
+- `SDXLEngine`: pinned SDXL image generation, internal capture and intervention
+  on Modal through `DiffusionGenerationSpec`, `DiffusionCaptureSpec` and
+  `DiffusionInterventionSpec`; see [diffusion](DIFFUSION.md).
 
 Current runner support:
 
@@ -381,7 +390,8 @@ Important methods:
 - `capabilities()`
 - `runtime_spec()`
 - `planning_errors(spec)`
-  - currently rejects MoE routing capture with `enable_prefix_caching=True`
+  - validates numeric ranges, boolean types, and supported `extra` options
+  - rejects MoE routing capture with `enable_prefix_caching=True`
   - allows compiled mode (`enforce_eager=False`) and batched routing capture
     when prefix caching is disabled
 - `capture(spec)`
@@ -510,6 +520,16 @@ Fields:
 - `layers`
 - `tokens`
 - `storage`
+- `layer_indexing`: new Python sites default to `"decoder_block"` (zero-based
+  block output for `resid_post`, matching intervention indices). Explicit
+  `"vllm_aux"` preserves backend auxiliary indices. Old serialized sites without
+  this field deserialize in legacy mode; old Python workflows must opt into
+  legacy mode explicitly if preserving their former requests.
+
+See [residual layer indexing and migration](residual_layer_indexing.md) before
+reusing historical activation banks or removing a manual `source_layer_map`.
+New captures carry versioned coordinate provenance; unsupported backend
+conventions fail closed rather than silently applying an offset.
 
 ### `RoutingRecord`
 
@@ -1154,6 +1174,56 @@ Use when:
 - a Python workflow file should fully describe its named runners via `build_runner_specs()`
 - you want one checked-in workflow definition to materialize concrete runners without CLI-only glue
 
+## Explicit adapter registration
+
+Trusted adapter bootstrap code can call `register_engine(kind, loader)`,
+`register_capture_site(kind, loader)`, `register_intervention_site(kind, loader)`,
+`register_feature_codec(...)`, and `register_operation(...)` from
+`pipelines_v2.api`. Register before loading the corresponding workflow payload in
+**each process**, including the worker. Registrations are process-local and
+reject duplicate names; serialized payloads cannot name importable loader code.
+There is no automatic plugin discovery.
+
+`register_operation(kind, loader=..., executor=..., artifact_kind=...)` registers
+an artifact-bound operation's loader, placement and output identity together.
+Its executor returns `OperationExecutionResult`, imported from
+`pipelines_v2.operations.execution`. Generic tensor codec helpers
+`encode_tensor_feature_payload` and `decode_feature_payload` are imported from
+`pipelines_v2.storage.features`. Local and remote dispatch look
+up this registration at execution time, including registrations made after the
+runner was imported. New model adapters use the existing capture, generation
+and intervention specs. `runtime.artifacts.ARTIFACT_BOUND_SPECS` remains a legacy
+built-in snapshot; new code must use the live `is_artifact_operation` lookup.
+
+New capture sites carry an explicit `kind` and integer `schema_version=1`.
+Untagged residual/router sites retain their historical serialization. New write
+sites use the intervention-site registry. A loader must return the registered
+kind; unsupported schema versions fail before execution. Adapter code defines
+the scientific quantity and granular capabilities. `TARGET_LOGPROBS` is separate
+from `LOGPROBS`; no existing engine gains target-token readout merely because
+this capability identifier exists.
+
+Dense feature codecs register a kind, versioned storage format, encoder and
+decoder together. Encoders must honor `tensor_key_prefix` and preserve the kind;
+readers validate the format/kind pairing. Unregistered ndarrays or explicitly
+dense formats are rejected rather than written as JSON. Existing residual v1/v2
+and MoE-routing tensor references remain readable. Small legacy JSON annotation
+payloads remain supported.
+
+An additive optional dataclass field can opt into
+`field(default=..., metadata={"omit_if_default": True})` (or a default factory).
+This omits its default from ordinary and semantic serialization, preserving old
+hashes. Non-default values participate in both hashes. Use ordinary value
+comparison for such defaults; tensor-valued defaults are unsupported. This is
+opt-in and does not alter any existing field's meaning.
+
+Capture-site registration also accepts `empty_payload(site)` for empty remote
+partitions. Dense feature registration accepts `merge(left, right)` for shard
+assembly. Both callbacks are explicit: absent semantics fail instead of dropping
+sites or assuming every tensor has the legacy layer layout. Registered codecs
+with no tensors retain a versioned metadata envelope so their decoder still
+runs; the old empty residual/router JSON representation is preserved.
+
 ## Deployment Layer
 
 Deployments are for long-lived services. Workflows remain finite jobs that
@@ -1761,6 +1831,14 @@ workflow = WorkflowSpec(
 result = WorkflowOrchestrator({"gpu": capture_runner, "cpu": analysis_runner}).run(workflow)
 probe_artifact = result.step("probe")
 ```
+
+## Scientific provenance
+
+New artifacts carry versioned scientific identity in manifest metadata. Legacy
+manifests remain readable, while final/partial reuse requires matching complete
+identity. See [Scientific provenance and reuse](PROVENANCE.md) for resolution,
+sharding, source/privacy boundaries and current unresolved cases. Identity
+completeness is separate from measured GPU qualification.
 
 ## Current Limits To Know About
 

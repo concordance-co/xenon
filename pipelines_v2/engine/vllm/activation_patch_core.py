@@ -12,6 +12,7 @@ from .patching import (
     register_activation_patch_centroids,
     register_activation_patch_directions,
     register_activation_patch_subspace,
+    reset_activation_patch_sources,
     set_batch_patch_specs,
 )
 
@@ -30,5 +31,6 @@ __all__ = [
     "register_activation_patch_centroids",
     "register_activation_patch_directions",
     "register_activation_patch_subspace",
+    "reset_activation_patch_sources",
     "set_batch_patch_specs",
 ]

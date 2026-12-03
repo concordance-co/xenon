@@ -15,6 +15,14 @@ from pipelines_v2.engine.prompt_metadata import resolve_prompt_metadata, section
 from pipelines_v2.engine.routing import requested_topk_from_gate_k, routing_record_payload
 from pipelines_v2.operations.specs import CaptureSpec, MoERoutingSite, ResidualSite, RoutingRecord, TokenPooling
 
+from .residual_coordinates import (
+    audit_model_coordinates,
+    auxiliary_index,
+    auxiliary_indices,
+    coordinate_metadata,
+    validate_capture_coordinates,
+)
+
 if TYPE_CHECKING:
     from pipelines_v2.engine.vllm.engine import VLLMEngine
 
@@ -58,7 +66,8 @@ def run_vllm_capture(
     examples = list(spec.dataset.examples)
     residual_sites = [site for site in spec.sites if isinstance(site, ResidualSite)]
     routing_sites = [site for site in spec.sites if isinstance(site, MoERoutingSite)]
-    residual_layers = sorted({int(layer) for site in residual_sites for layer in site.layers})
+    residual_layers = auxiliary_indices(residual_sites)
+    validate_capture_coordinates(engine, residual_sites)
     wants_residual = bool(residual_sites)
     wants_routing = bool(routing_sites)
     wants_generation = bool(spec.generation.enabled)
@@ -79,28 +88,13 @@ def run_vllm_capture(
             "MoE routing capture currently requires enable_prefix_caching=False in the current vLLM implementation"
         )
 
+    # Share the session path's engine kwargs (dtype, revision and model_seed
+    # included) so a single-step run loads what semantic_identity() records.
+    # Imported here because session imports this module.
+    from .session import _base_llm_kwargs
+
     model_path = engine.resolved_model_path()
-    llm_kwargs: dict[str, Any] = {
-        "model": model_path,
-        "enforce_eager": bool(engine.enforce_eager),
-        "max_num_seqs": int(engine.max_num_seqs or 1),
-        "enable_chunked_prefill": bool(engine.enable_chunked_prefill),
-        "enable_prefix_caching": bool(engine.enable_prefix_caching),
-        "tensor_parallel_size": int(engine.tensor_parallel_size or 1),
-        "pipeline_parallel_size": int(engine.pipeline_parallel_size or 1),
-        "gpu_memory_utilization": float(engine.gpu_memory_utilization or 0.90),
-    }
-    if engine.distributed_executor_backend:
-        llm_kwargs["distributed_executor_backend"] = str(engine.distributed_executor_backend)
-    if model_path != engine.canonical_model_name():
-        llm_kwargs["served_model_name"] = engine.canonical_model_name()
-    if engine.max_model_len:
-        llm_kwargs["max_model_len"] = int(engine.max_model_len)
-    if engine.max_num_batched_tokens is not None:
-        llm_kwargs["max_num_batched_tokens"] = int(engine.max_num_batched_tokens)
-    if engine.async_scheduling:
-        llm_kwargs["async_scheduling"] = True
-    llm_kwargs.update(engine.extra_llm_kwargs())
+    llm_kwargs: dict[str, Any] = _base_llm_kwargs(engine)
     reasoning_parser = (engine.reasoning_parser or "").strip()
     if spec.generation.capture_reasoning and not reasoning_parser and "qwen3" in str(engine.model_id).lower():
         reasoning_parser = "qwen3"
@@ -146,17 +140,7 @@ def run_vllm_capture(
             tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
             tokenizer_seconds = time.perf_counter() - tokenizer_started
             preflight_started = time.perf_counter()
-            _preflight_prompt_lengths(
-                tokenizer=tokenizer,
-                examples=examples,
-                max_model_len=engine.max_model_len,
-                add_generation_prompt=bool(engine.add_generation_prompt),
-                generation_max_tokens=spec.generation.max_tokens if wants_generation else None,
-                tools=spec.generation.chat_tools,
-                tool_choice=spec.generation.tool_choice,
-                enable_thinking=engine.enable_thinking,
-                chat_template_kwargs=dict(engine.extra.get("chat_template_kwargs", {})),
-            )
+            _preflight_spec_prompt_lengths(engine=engine, spec=spec, tokenizer=tokenizer)
             preflight_seconds = time.perf_counter() - preflight_started
             try:
                 engine_started = time.perf_counter()
@@ -250,6 +234,28 @@ def _preflight_prompt_lengths(
         )
 
 
+def _preflight_spec_prompt_lengths(*, engine: VLLMEngine, spec: Any, tokenizer: Any) -> None:
+    from pipelines_v2.operations.interventions import GenerationRunSpec
+
+    if not isinstance(spec, (CaptureSpec, GenerationRunSpec)) or spec.dataset.is_deferred:
+        return
+    examples = list(spec.dataset.examples)
+    if isinstance(spec, GenerationRunSpec) and spec.select_when is not None:
+        allowed = {str(key) for key in spec.select_when.resolve_example_keys()}
+        examples = [example for example in examples if str(example.key) in allowed]
+    _preflight_prompt_lengths(
+        tokenizer=tokenizer,
+        examples=examples,
+        max_model_len=engine.max_model_len,
+        add_generation_prompt=bool(engine.add_generation_prompt),
+        generation_max_tokens=spec.generation.max_tokens if spec.generation.enabled else None,
+        tools=spec.generation.chat_tools,
+        tool_choice=spec.generation.tool_choice,
+        enable_thinking=engine.enable_thinking,
+        chat_template_kwargs=dict(engine.extra.get("chat_template_kwargs", {})),
+    )
+
+
 def _engine_init_error_message(exc: BaseException, *, llm_kwargs: dict[str, Any]) -> str:
     """Attach actionable engine config context to vLLM's opaque init failures.
 
@@ -289,6 +295,7 @@ def run_vllm_capture_with_runtime(
 ) -> EngineCaptureResult:
     """Run capture against an already-loaded reusable vLLM runtime."""
 
+    _preflight_spec_prompt_lengths(engine=runtime.engine, spec=spec, tokenizer=runtime.tokenizer)
     return _run_vllm_capture_loaded(
         engine=runtime.engine,
         spec=spec,
@@ -298,6 +305,7 @@ def run_vllm_capture_with_runtime(
         batch_callback=batch_callback,
         progress_callback=progress_callback,
         load_performance=dict(getattr(runtime, "load_performance", {}) or {}),
+        captured_auxiliary_indices=runtime.residual_auxiliary_indices,
     )
 
 
@@ -311,6 +319,7 @@ def _run_vllm_capture_loaded(
     batch_callback: Callable[[list[Example], list[dict[str, Any]], list[dict[str, Any]]], None] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     load_performance: dict[str, float] | None = None,
+    captured_auxiliary_indices: tuple[int, ...] | None = None,
 ) -> EngineCaptureResult:
     from functools import partial
 
@@ -318,7 +327,27 @@ def _run_vllm_capture_loaded(
     examples = list(spec.dataset.examples)
     residual_sites = [site for site in spec.sites if isinstance(site, ResidualSite)]
     routing_sites = [site for site in spec.sites if isinstance(site, MoERoutingSite)]
-    residual_layers = sorted({int(layer) for site in residual_sites for layer in site.layers})
+    requested_auxiliary_indices = auxiliary_indices(residual_sites)
+    residual_layers = (
+        list(captured_auxiliary_indices)
+        if captured_auxiliary_indices is not None
+        else requested_auxiliary_indices
+    )
+    if not set(requested_auxiliary_indices).issubset(residual_layers):
+        raise ValueError("Capture requests auxiliary boundaries missing from the loaded session")
+    validate_capture_coordinates(engine, residual_sites)
+    requested_blocks = tuple(sorted({
+        int(layer)
+        for site in residual_sites
+        if site.layer_indexing == "decoder_block"
+        for layer in site.layers
+    }))
+    coordinate_audits = (
+        llm.apply_model(partial(audit_model_coordinates, requested_blocks=requested_blocks))
+        if requested_blocks else []
+    )
+    if requested_blocks and not coordinate_audits:
+        raise RuntimeError("No model workers verified residual capture coordinates")
     wants_residual = bool(residual_sites)
     wants_routing = bool(routing_sites)
     wants_generation = bool(spec.generation.enabled)
@@ -351,6 +380,8 @@ def _run_vllm_capture_loaded(
         )
 
     feature_payloads: dict[str, dict[str, Any]] = {site.name: _empty_feature(site) for site in spec.sites}
+    for site in residual_sites:
+        feature_payloads[site.name]["residual_coordinates"]["runtime_audits"] = coordinate_audits
     generations: list[dict[str, Any]] = []
     example_metadata: list[dict[str, Any]] = []
     performance_batches: list[dict[str, float | int]] = []
@@ -520,7 +551,11 @@ def _run_vllm_capture_loaded(
             "router_enabled": router_enabled,
             "requested_router_layers": sorted({int(layer) for site in routing_sites for layer in site.layers}),
             "discovered_router_layers": discovered_router_layers,
-            "residual_layers": residual_layers,
+            "residual_layers": sorted({int(layer) for site in residual_sites for layer in site.layers}),
+            "captured_auxiliary_indices": residual_layers,
+            "residual_layer_coordinates": {
+                site.name: feature_payloads[site.name]["residual_coordinates"] for site in residual_sites
+            },
             "batch_size": batch_size,
             "spec_hash": spec.spec_hash(),
             "performance": performance,
@@ -566,6 +601,7 @@ def _empty_feature(site: ResidualSite | MoERoutingSite) -> dict[str, Any]:
             "kind": "residual",
             "site": site.site,
             "storage": {"dtype": site.storage.dtype, "format": site.storage.format},
+            "residual_coordinates": coordinate_metadata(site),
             "layers": {str(layer): {} for layer in site.layers},
         }
         if site.pooling is not None:
@@ -826,6 +862,8 @@ def _fill_residual_features(
         return
     if residual is None:
         raise RuntimeError("Residual capture requested but no residual tensor was produced")
+    if residual.ndim != 3 or residual.shape[0] != len(residual_layers):
+        raise RuntimeError("Residual tensor layer axis does not match the loaded auxiliary capture plan")
     layer_index = {layer: idx for idx, layer in enumerate(residual_layers)}
     for site in residual_sites:
         positions = site.tokens.resolve(token_count, token_sections=token_sections)
@@ -838,7 +876,7 @@ def _fill_residual_features(
             selected_positions=positions,
         )
         for layer in site.layers:
-            idx = layer_index[int(layer)]
+            idx = layer_index[auxiliary_index(site, int(layer))]
             values = residual[idx, positions, :]
             if site.pooling is not None:
                 values, pooling_indices = _pool_capture_values(values, pooling=site.pooling)
@@ -854,6 +892,7 @@ def _fill_residual_features(
                 record_tokens = positions
             feature_payloads[site.name]["layers"][str(layer)][example.key] = {
                 "tokens": record_tokens,
+                    "selected_token_positions": list(record_tokens),
                 "values": values,
                 "prompt_hash": example.prompt_hash,
                 "token_sections": record_token_sections,
@@ -1306,6 +1345,7 @@ def _fill_router_features(
                 )
             feature_payloads[site.name]["layers"][str(layer)][example.key] = {
                 "tokens": positions,
+                    "selected_token_positions": list(positions),
                 "records": records_by_token,
                 "prompt_hash": example.prompt_hash,
                 "token_sections": feature_token_sections,

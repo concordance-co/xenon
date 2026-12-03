@@ -637,6 +637,18 @@ class PostgresCatalog:
             ADD COLUMN IF NOT EXISTS produced_by_step_id TEXT NULL
             """
         )
+        # The step-input and artifact foreign keys reference workflow_step_id.
+        # PostgreSQL requires this unique constraint before it accepts them.
+        self._ensure_constraint(
+            cur,
+            table="pipelines_v2_workflow_steps",
+            name="pipelines_v2_workflow_steps_workflow_step_id_key",
+            ddl="""
+                ALTER TABLE pipelines_v2_workflow_steps
+                ADD CONSTRAINT pipelines_v2_workflow_steps_workflow_step_id_key
+                UNIQUE (workflow_step_id)
+            """,
+        )
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS pipelines_v2_workflow_step_inputs (
@@ -670,16 +682,6 @@ class PostgresCatalog:
                 REFERENCES pipelines_v2_workflow_runs (run_id)
                 ON DELETE SET NULL
                 NOT VALID
-            """,
-        )
-        self._ensure_constraint(
-            cur,
-            table="pipelines_v2_workflow_steps",
-            name="pipelines_v2_workflow_steps_workflow_step_id_key",
-            ddl="""
-                ALTER TABLE pipelines_v2_workflow_steps
-                ADD CONSTRAINT pipelines_v2_workflow_steps_workflow_step_id_key
-                UNIQUE (workflow_step_id)
             """,
         )
         self._ensure_constraint(

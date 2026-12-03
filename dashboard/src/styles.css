@@ -3,15 +3,60 @@
 @tailwind utilities;
 
 /* =========================================================================
- * Industrial utility theme. Warm dark neutrals, sharp status accents.
- * Written to feel like machine tooling, not an AI app shell.
+ * Ink on paper.
+ * Chrome is monochrome. Color carries signal only: vermilion for positive
+ * activation, indigo for negative, ochre for anything alive.
+ * Values are OKLCH triples so Tailwind can apply alpha.
  * ========================================================================= */
 
 @layer base {
-  :root {
+  :root,
+  :root[data-theme="paper"] {
+    color-scheme: light;
+    --ink-950: 96.6% 0.011 85;
+    --ink-900: 98.4% 0.007 85;
+    --ink-850: 94.4% 0.012 85;
+    --ink-800: 90.5% 0.013 84;
+    --ink-750: 88% 0.014 84;
+    --ink-700: 83.5% 0.015 82;
+    --ink-600: 72% 0.016 80;
+    --ink-500: 59% 0.016 75;
+    --ink-400: 49% 0.016 70;
+    --ink-300: 40% 0.017 65;
+    --ink-200: 32% 0.018 62;
+    --ink-100: 25% 0.018 60;
+    --ink-50: 17.5% 0.02 58;
+    --pos: 58% 0.2 33;
+    --neg: 43% 0.13 262;
+    --live: 66% 0.14 72;
+    --ok: 50% 0.085 152;
+    --fail: 50% 0.19 22;
+    --reuse: 50% 0.07 300;
+    --shadow: 30% 0.03 60;
+  }
+
+  :root[data-theme="sumi"] {
     color-scheme: dark;
-    --grid-line: rgba(255, 255, 255, 0.025);
-    --grid-line-strong: rgba(255, 255, 255, 0.055);
+    --ink-950: 15.5% 0.007 70;
+    --ink-900: 18.6% 0.008 70;
+    --ink-850: 21.5% 0.009 70;
+    --ink-800: 25% 0.01 70;
+    --ink-750: 28% 0.011 70;
+    --ink-700: 32% 0.012 72;
+    --ink-600: 42% 0.013 74;
+    --ink-500: 54% 0.014 78;
+    --ink-400: 65% 0.015 80;
+    --ink-300: 75% 0.015 82;
+    --ink-200: 84% 0.015 84;
+    --ink-100: 90% 0.014 85;
+    --ink-50: 95.5% 0.013 85;
+    --pos: 70% 0.185 38;
+    --neg: 72% 0.115 250;
+    --live: 80% 0.13 82;
+    --ok: 74% 0.1 152;
+    --fail: 66% 0.19 22;
+    --reuse: 72% 0.07 300;
+    --shadow: 5% 0.01 60;
   }
 
   html,
@@ -21,46 +66,53 @@
   }
 
   body {
-    /* Dual-layer blueprint grid. Fine 24px lattice + a stronger 96px major grid.
-       Reads as machinist graph paper rather than generic texture. */
-    background-image:
-      linear-gradient(var(--grid-line-strong) 1px, transparent 1px),
-      linear-gradient(90deg, var(--grid-line-strong) 1px, transparent 1px),
-      linear-gradient(var(--grid-line) 1px, transparent 1px),
-      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
-    background-size:
-      96px 96px,
-      96px 96px,
-      24px 24px,
-      24px 24px;
-    background-position: -1px -1px;
-  }
-
-  * {
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    font-feature-settings: "ss01", "cv11"; /* IBM Plex humanist variants on */
+    @apply bg-ink-950 text-ink-100 font-sans antialiased;
+    font-feature-settings: "ss01", "cv05";
+    text-rendering: optimizeLegibility;
   }
 
   ::selection {
-    background: rgba(224, 164, 88, 0.3);
-    color: #f6f3ea;
+    background: oklch(var(--live) / 0.32);
   }
 
-  /* Tighter scrollbars, warm tone */
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 9px;
+    height: 9px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #322e27;
-    border-radius: 4px;
+    background: oklch(var(--ink-700));
+    border-radius: 6px;
+    border: 2px solid oklch(var(--ink-950));
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #44403a;
+    background: oklch(var(--ink-600));
+  }
+
+  :focus-visible {
+    outline: 1.5px solid oklch(var(--ink-50));
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 }
 
@@ -69,46 +121,67 @@
     @apply font-mono tracking-tight;
   }
 
-  .chip {
-    @apply inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[2px] text-2xs font-mono uppercase tracking-wider border leading-tight;
+  /* Small caps label: the only "chrome" voice in the interface. */
+  .label {
+    @apply font-sans text-[0.66rem] font-medium uppercase tracking-[0.14em] text-ink-500;
+  }
+  .field-label {
+    @apply label;
   }
 
+  .num {
+    @apply font-mono tabular-nums tracking-tight;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[3px] text-2xs font-sans uppercase tracking-wider border leading-tight;
+  }
   .chip-muted {
-    @apply chip bg-ink-800 border-ink-700 text-ink-300;
+    @apply chip bg-ink-850 border-ink-800 text-ink-300;
   }
 
   .rule {
     @apply border-b border-ink-800;
   }
 
-  /* Hairline accent — used on the left edge of group labels to give schematic
-     tick-marks their signature placement. */
   .hair {
     @apply relative before:absolute before:-left-1.5 before:top-1/2 before:-translate-y-1/2 before:w-1 before:h-px before:bg-ink-600;
   }
 
   .panel {
-    @apply bg-ink-900 border border-ink-800;
+    @apply bg-ink-900 border border-ink-800 rounded-[3px];
   }
 
+  /* Quiet button: text first, border on intent. */
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 h-7 px-2.5 rounded-[3px] text-[0.78rem] font-medium text-ink-200
+      border border-ink-700 bg-ink-900 transition-colors duration-150
+      hover:border-ink-500 hover:text-ink-50 active:bg-ink-850
+      disabled:opacity-40 disabled:pointer-events-none;
+  }
+  .btn-solid {
+    @apply btn bg-ink-50 border-ink-50 text-ink-950 hover:bg-ink-200 hover:border-ink-200 hover:text-ink-950 active:bg-ink-300;
+  }
   .btn-ghost {
-    @apply inline-flex items-center gap-1.5 px-2 py-0.5 text-2xs uppercase tracking-widest font-mono text-ink-300 hover:text-ink-50 hover:bg-ink-800 border border-transparent hover:border-ink-700 rounded-[2px] transition-colors;
+    @apply inline-flex items-center gap-1.5 px-2 py-0.5 text-2xs uppercase tracking-widest font-sans font-medium text-ink-400
+      hover:text-ink-50 hover:bg-ink-850 border border-transparent rounded-[3px] transition-colors;
   }
-
   .btn-ghost-lg {
     @apply btn-ghost text-xs normal-case tracking-wide py-1;
   }
+  .link {
+    @apply underline decoration-ink-600 decoration-1 underline-offset-[3px] hover:decoration-ink-50 transition-colors;
+  }
 
-  .field-label {
-    @apply text-[0.625rem] uppercase tracking-[0.15em] text-ink-500 font-mono;
+  .input {
+    @apply h-7 px-2 rounded-[3px] bg-ink-900 border border-ink-700 text-[0.8rem] text-ink-50 placeholder:text-ink-500
+      focus:border-ink-400 focus:outline-none transition-colors;
   }
 
   .dot {
     @apply inline-block w-1.5 h-1.5 rounded-full;
   }
 
-  /* Measurement-bar caps — used for step-counts bar, gives it the look of a
-     precision gauge instead of a progress bar. */
   .gauge {
     @apply relative bg-ink-850 border-y border-ink-700;
   }
@@ -119,9 +192,35 @@
   }
   .gauge::before { left: 0; }
   .gauge::after { right: 0; }
+
+  /* Segmented control */
+  .seg {
+    @apply inline-flex items-center rounded-[4px] border border-ink-700 bg-ink-900 p-[2px] gap-[2px];
+  }
+  .seg > button {
+    @apply h-6 px-2.5 rounded-[2px] text-[0.74rem] font-medium text-ink-400 transition-colors hover:text-ink-50;
+  }
+  .seg > button[aria-pressed="true"] {
+    @apply bg-ink-50 text-ink-950;
+  }
 }
 
-/* React Flow — flatten into the industrial theme */
+/* Paper grain: a barely-there fibre texture on the page surface. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.5;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='220' height='220'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.5  0 0 0 0 0.45  0 0 0 0 0.38  0 0 0 0.09 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+#root {
+  position: relative;
+  z-index: 1;
+}
+
+/* React Flow, drawn in ink */
 .react-flow__renderer {
   background: transparent;
 }
@@ -129,41 +228,40 @@
   display: none;
 }
 .react-flow__edge-path {
-  stroke: #44403a;
-  stroke-width: 1.25;
+  stroke: oklch(var(--ink-600));
+  stroke-width: 1.1;
 }
 .react-flow__edge.selected .react-flow__edge-path,
 .react-flow__edge:focus .react-flow__edge-path,
 .react-flow__edge:focus-visible .react-flow__edge-path,
 .react-flow__edge-highlighted .react-flow__edge-path {
-  stroke: #e0a458 !important;
-  stroke-width: 1.75 !important;
+  stroke: oklch(var(--ink-50)) !important;
+  stroke-width: 1.6 !important;
 }
 .react-flow__edge-resolved .react-flow__edge-path {
   stroke-dasharray: 4 3;
 }
 .react-flow__controls {
-  background: #221f1a;
-  border: 1px solid #322e27;
+  background: oklch(var(--ink-900));
+  border: 1px solid oklch(var(--ink-800));
   box-shadow: none;
 }
 .react-flow__controls button {
   background: transparent;
-  border-bottom: 1px solid #322e27;
-  color: #b7b1a5;
-  fill: #b7b1a5;
+  border-bottom: 1px solid oklch(var(--ink-800));
+  color: oklch(var(--ink-300));
+  fill: oklch(var(--ink-300));
 }
 .react-flow__controls button:hover {
-  background: #2a2621;
-  color: #f6f3ea;
+  background: oklch(var(--ink-850));
 }
 .react-flow__minimap {
-  background: #15130f !important;
-  border: 1px solid #322e27;
+  background: oklch(var(--ink-900)) !important;
+  border: 1px solid oklch(var(--ink-800));
 }
 .react-flow__handle {
-  background: #615c54;
-  border: 1px solid #1a1814;
+  background: oklch(var(--ink-500));
+  border: 1px solid oklch(var(--ink-950));
   width: 6px;
   height: 6px;
 }

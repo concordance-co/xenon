@@ -7,7 +7,7 @@ that is already present in the catalog.
 
 from __future__ import annotations
 
-from typing import Any, Mapping  # noqa: F401
+from typing import Any, Mapping
 
 from pipelines_v2.dashboard.models import (
     ArtifactSummary,
@@ -17,7 +17,8 @@ from pipelines_v2.dashboard.models import (
     StepDetail,
     StepSummary,
 )
-from pipelines_v2.dashboard.normalize import build_run_detail
+from pipelines_v2.dashboard.normalize import build_run_detail, collect_step_refs
+from pipelines_v2.dashboard.result_preview import result_location
 from pipelines_v2.storage.artifacts import ArtifactManifest
 from pipelines_v2.workflow.records import WorkflowRunRecord, WorkflowStepRecord
 
@@ -29,6 +30,7 @@ def build_step_detail(
     target_step: str,
     artifact_manifest: ArtifactManifest | None,
     report_artifact_id: str | None = None,
+    report_manifest: ArtifactManifest | None = None,
 ) -> StepDetail:
     """Shape a single step's detail response."""
     run_detail = build_run_detail(run, step_records)
@@ -38,6 +40,7 @@ def build_step_detail(
         target_step=target_step,
         artifact_manifest=artifact_manifest,
         report_artifact_id=report_artifact_id,
+        report_manifest=report_manifest,
     )
 
 
@@ -48,8 +51,13 @@ def build_step_detail_from_run_detail(
     target_step: str,
     artifact_manifest: ArtifactManifest | None,
     report_artifact_id: str | None = None,
+    report_manifest: ArtifactManifest | None = None,
 ) -> StepDetail:
-    """Shape a single step detail response from a precomputed run detail."""
+    """Shape a single step detail response from a precomputed run detail.
+
+    `report_manifest` is the manifest of the report artifact that may hold a
+    copy of this step's result (the same one the result endpoint reads).
+    """
     target = next((s for s in run_detail.steps if s.step_name == target_step), None)
     if target is None:
         raise LookupError(f"Unknown step: {target_step}")
@@ -67,14 +75,17 @@ def build_step_detail_from_run_detail(
     artifact_summary = _summarize_manifest(artifact_manifest) if artifact_manifest is not None else None
 
     # Phase C keeps result_summary minimal — actual headline / tables parsing
-    # lives behind the report endpoint (Phase F) because it requires reading
-    # files from disk. Expose availability flag so the UI can link out.
-    has_result_ref = artifact_summary is not None and _has_storage_ref(
-        artifact_summary.storage_refs, "result"
+    # lives behind the result endpoint because it requires reading files from
+    # disk. The flags say whether that endpoint can show the result now: a
+    # result recorded in a Modal volume or a deleted local file is not shown.
+    location = result_location(
+        artifact_manifest=artifact_manifest,
+        report_manifest=report_manifest,
+        step_name=target_step,
     )
     result_summary: ResultSummary | None = None
     if artifact_summary is not None:
-        result_summary = ResultSummary(headline=None, tables=[], raw_available=has_result_ref)
+        result_summary = ResultSummary(headline=None, tables=[], raw_available=location == "local")
 
     has_capture = _has_capture_reachable(run, target_step)
 
@@ -91,10 +102,8 @@ def build_step_detail_from_run_detail(
         has_dataset=has_capture,
         has_labels=has_capture,
         has_artifact=artifact_summary is not None,
-        # Show the Results tab when anything useful is reachable: a stored
-        # result ref, a downstream report artifact (which copies results), or
-        # a report_artifact_id on the step itself.
-        has_results=has_result_ref or report_artifact_id is not None,
+        has_results=location == "local",
+        result_location=location,
     )
 
 
@@ -124,7 +133,7 @@ def _has_capture_reachable(run: WorkflowRunRecord, target_step: str) -> bool:
         kind = spec.get("kind") if isinstance(spec, Mapping) else None
         declared = entry.get("depends_on") or ()
         deps_from_declared = tuple(str(d) for d in declared if isinstance(d, str))
-        deps_inferred = _collect_step_refs(spec if isinstance(spec, Mapping) else {})
+        deps_inferred = collect_step_refs(spec if isinstance(spec, Mapping) else {})
         index[name] = (
             str(kind) if kind is not None else None,
             tuple(sorted(set(deps_from_declared) | deps_inferred)),
@@ -151,25 +160,6 @@ def _has_capture_reachable(run: WorkflowRunRecord, target_step: str) -> bool:
             return True
         stack.extend(deps)
     return False
-
-
-def _collect_step_refs(value: Any) -> set[str]:
-    """Walk a raw spec dict and return referenced step names via StepRef-like
-    payloads. Mirrors the ref shapes produced by `to_dict()` without importing
-    them, so it works on payloads produced by unknown op kinds."""
-    out: set[str] = set()
-    if isinstance(value, Mapping):
-        if "step" in value and isinstance(value.get("step"), str) and (
-            "output" in value or "feature_name" in value or "label_name" in value
-        ):
-            out.add(str(value["step"]))
-            return out
-        for v in value.values():
-            out.update(_collect_step_refs(v))
-    elif isinstance(value, (list, tuple)):
-        for v in value:
-            out.update(_collect_step_refs(v))
-    return out
 
 
 def _lookup_raw_spec(workflow_payload: Mapping[str, Any], step_name: str) -> dict[str, Any]:
@@ -339,8 +329,3 @@ def _summarize_manifest(manifest: ArtifactManifest) -> ArtifactSummary:
         engine=dict(manifest.engine),
         example_coverage=dict(manifest.example_coverage),
     )
-
-
-def _has_storage_ref(refs: Mapping[str, Any], key: str) -> bool:
-    value = refs.get(key)
-    return value is not None and value != {}

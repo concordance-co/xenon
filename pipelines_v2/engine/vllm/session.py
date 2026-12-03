@@ -17,6 +17,7 @@ from pipelines_v2.operations.specs import (
 )
 
 from .intervention_build import build_llm_kwargs
+from .residual_coordinates import auxiliary_indices, validate_capture_coordinates
 
 if TYPE_CHECKING:
     from pipelines_v2.engine.base import (
@@ -44,6 +45,7 @@ class VLLMSessionRuntime:
     batch_size: int
     session_key: str
     load_performance: dict[str, float]
+    residual_auxiliary_indices: tuple[int, ...] = ()
     _tempdir: tempfile.TemporaryDirectory[str] | None = None
 
     def capture(
@@ -94,6 +96,7 @@ def build_vllm_session_runtime(
     engine: "VLLMEngine",
     specs: Sequence[OperationSpec],
     progress_callback: Any | None = None,
+    preflight_spec: OperationSpec | None = None,
 ) -> VLLMSessionRuntime:
     """Construct one loaded vLLM runtime for a compatible operation group."""
 
@@ -121,11 +124,19 @@ def build_vllm_session_runtime(
 
     enable_model_load_progress(llm_kwargs, progress_callback)
     load_started = time.perf_counter()
-    tokenizer_started = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(engine.resolved_model_path(), trust_remote_code=True)
-    tokenizer_seconds = time.perf_counter() - tokenizer_started
-    engine_started = time.perf_counter()
     try:
+        tokenizer_started = time.perf_counter()
+        tokenizer = AutoTokenizer.from_pretrained(engine.resolved_model_path(), trust_remote_code=True)
+        tokenizer_seconds = time.perf_counter() - tokenizer_started
+        from .capture import _preflight_spec_prompt_lengths
+
+        preflight_started = time.perf_counter()
+        for spec in specs_tuple:
+            _preflight_spec_prompt_lengths(engine=engine, spec=spec, tokenizer=tokenizer)
+        if preflight_spec is not None:
+            _preflight_spec_prompt_lengths(engine=engine, spec=preflight_spec, tokenizer=tokenizer)
+        preflight_seconds = time.perf_counter() - preflight_started
+        engine_started = time.perf_counter()
         with model_load_progress_monitor(progress_callback):
             llm = LLM(**llm_kwargs)
     except Exception:
@@ -135,6 +146,7 @@ def build_vllm_session_runtime(
     engine_init_seconds = time.perf_counter() - engine_started
     load_performance = {
         "tokenizer_load_seconds": float(tokenizer_seconds),
+        "prompt_preflight_seconds": float(preflight_seconds),
         "engine_init_seconds": float(engine_init_seconds),
         "model_ready_seconds": float(time.perf_counter() - load_started),
     }
@@ -154,6 +166,7 @@ def build_vllm_session_runtime(
         batch_size=max(1, int(engine.max_num_seqs or 1)),
         session_key=vllm_session_key(engine=engine, specs=specs_tuple),
         load_performance=load_performance,
+        residual_auxiliary_indices=tuple(_residual_layers_for_specs(specs_tuple)),
         _tempdir=tempdir,
     )
 
@@ -181,6 +194,10 @@ def build_vllm_session_llm_kwargs(
             llm_kwargs["structured_outputs_config"] = {"reasoning_parser": reasoning_parser}
 
     residual_layers = _residual_layers_for_specs(specs_tuple)
+    validate_capture_coordinates(engine, [
+        site for spec in specs_tuple if isinstance(spec, CaptureSpec)
+        for site in spec.sites if isinstance(site, ResidualSite)
+    ])
     tempdir: tempfile.TemporaryDirectory[str] | None = None
     if residual_layers:
         tempdir = tempfile.TemporaryDirectory(prefix="pipelines_v2_vllm_")
@@ -267,21 +284,21 @@ def _base_llm_kwargs(engine: "VLLMEngine") -> dict[str, Any]:
         llm_kwargs["max_num_batched_tokens"] = int(engine.max_num_batched_tokens)
     if bool(engine.async_scheduling):
         llm_kwargs["async_scheduling"] = True
+    if engine.dtype is not None:
+        llm_kwargs["dtype"] = engine.dtype
+    if engine.revision is not None:
+        llm_kwargs["revision"] = engine.revision
+    if engine.model_seed is not None:
+        llm_kwargs["seed"] = engine.model_seed
     llm_kwargs.update(engine.extra_llm_kwargs())
     return llm_kwargs
 
 
 def _residual_layers_for_specs(specs: Sequence[OperationSpec]) -> list[int]:
-    return sorted(
-        {
-            int(layer)
-            for spec in specs
-            if isinstance(spec, CaptureSpec)
-            for site in spec.sites
-            if isinstance(site, ResidualSite)
-            for layer in site.layers
-        }
-    )
+    return auxiliary_indices([
+        site for spec in specs if isinstance(spec, CaptureSpec)
+        for site in spec.sites if isinstance(site, ResidualSite)
+    ])
 
 
 def _reasoning_parser_for_specs(

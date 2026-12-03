@@ -641,6 +641,13 @@ def collapse_matrix_by_group(
     positive_keys: set[str],
     negative_keys: set[str],
 ) -> tuple[NDArray[np.float32], list[str]]:
+    """Collapse each group to the mean of its positive or negative members.
+
+    Members that match neither predicate do not enter the group mean. A group
+    with members on one side gives one row for that side; groups are not
+    paired across sides. A group with no labeled member gives no row. A group
+    with members on both sides is an error.
+    """
     grouped: dict[str, list[int]] = {}
     for index, group in enumerate(groups.tolist()):
         grouped.setdefault(str(group), []).append(index)
@@ -648,15 +655,15 @@ def collapse_matrix_by_group(
     rows: list[NDArray[np.float32]] = []
     row_keys: list[str] = []
     for group_key, indices in grouped.items():
-        member_keys = [example_keys[index] for index in indices]
-        is_positive = any(key in positive_keys for key in member_keys)
-        is_negative = any(key in negative_keys for key in member_keys)
-        if is_positive and is_negative:
+        positive_indices = [index for index in indices if example_keys[index] in positive_keys]
+        negative_indices = [index for index in indices if example_keys[index] in negative_keys]
+        if positive_indices and negative_indices:
             raise SpecValidationError(f"DirectionSpec group {group_key!r} mixes positive and negative members")
-        if not is_positive and not is_negative:
+        labeled_indices = positive_indices or negative_indices
+        if not labeled_indices:
             continue
-        rows.append(X[np.asarray(indices, dtype=np.int64)].mean(axis=0))
-        row_keys.append(f"{'positive' if is_positive else 'negative'}::{group_key}")
+        rows.append(X[np.asarray(labeled_indices, dtype=np.int64)].mean(axis=0))
+        row_keys.append(f"{'positive' if positive_indices else 'negative'}::{group_key}")
 
     if not rows:
         return np.empty((0, X.shape[1]), dtype=np.float32), []

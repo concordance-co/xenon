@@ -98,12 +98,14 @@ export function RunGraph({
       nodesDraggable={false}
       nodesConnectable={false}
     >
-      <Background color="#322e27" gap={24} size={1} />
-      <MiniMap
-        nodeColor={(n) => miniColor((n.data as GraphNodeData | undefined)?.status)}
-        pannable
-        zoomable
-      />
+      <Background color="oklch(var(--ink-700))" gap={24} size={1} />
+      {nodes.length > 14 ? (
+        <MiniMap
+          nodeColor={(n) => miniColor((n.data as GraphNodeData | undefined)?.status)}
+          pannable
+          zoomable
+        />
+      ) : null}
       <Controls showInteractive={false} />
     </ReactFlow>
   );
@@ -125,7 +127,7 @@ function StepNode(props: NodeProps<GraphNodeData>) {
   return (
     <div
       className={[
-        "group relative min-w-[12.5rem] max-w-[13rem] border bg-ink-850 transition-opacity shadow-[0_1px_0_0_rgba(0,0,0,0.6)]",
+        "group relative min-w-[12.5rem] max-w-[13rem] border bg-ink-850 transition-opacity ",
         statusBorderClass(data.status as StepStatus),
         data.selected ? "ring-2 ring-accent ring-offset-2 ring-offset-ink-950" : "",
         data.focus && !data.selected ? "ring-1 ring-accent/60" : "",
@@ -195,17 +197,15 @@ function StepNode(props: NodeProps<GraphNodeData>) {
 function miniColor(status: string | undefined): string {
   switch (status) {
     case "completed":
-      return "#7fb069";
+      return "oklch(var(--ink-50))";
     case "failed":
-      return "#d4675a";
+      return "oklch(var(--fail))";
     case "running":
-      return "#6ea8c9";
+      return "oklch(var(--live))";
     case "reused":
-      return "#a384c4";
-    case "pending":
-      return "#44403a";
+      return "oklch(var(--ink-400))";
     default:
-      return "#615c54";
+      return "oklch(var(--ink-700))";
   }
 }
 
@@ -254,7 +254,7 @@ function layoutDag(nodes: DagNode[], edges: DagEdge[]): { rfNodes: Node[]; rfEdg
       type: MarkerType.ArrowClosed,
       width: 12,
       height: 12,
-      color: "#615c54",
+      color: "oklch(var(--ink-500))",
     },
   }));
 

@@ -39,6 +39,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Enable uvicorn auto-reload for development.",
     )
     serve.add_argument(
+        "--stale-after-seconds",
+        type=float,
+        default=120.0,
+        help="Seconds without recorded activity after which a 'running' run is shown as stale.",
+    )
+    serve.add_argument(
         "--cache-list-ttl",
         type=float,
         default=15.0,
@@ -76,19 +82,56 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _serve(ns: argparse.Namespace) -> int:
     import uvicorn
 
+    config = load_workspace_config()
+    static_dir = Path(ns.static_dir) if ns.static_dir else config.dashboard_static_dir()
+    kwargs = {
+        "local_root": Path(ns.local_catalog_root) if ns.local_catalog_root else None,
+        "catalog_postgres_env": ns.catalog_postgres_env,
+        "static_dir": static_dir,
+        "cache_list_ttl": ns.cache_list_ttl,
+        "cache_hot_ttl": ns.cache_hot_ttl,
+        "cache_cold_ttl": ns.cache_cold_ttl,
+        "cache_maxsize": ns.cache_maxsize,
+        "stale_after_seconds": ns.stale_after_seconds,
+    }
+    address = f"http://{ns.host}:{ns.port}"
+    if static_dir is not None and (Path(static_dir) / "index.html").is_file():
+        print(f"Xenon interface: {address}", file=sys.stderr)
+    else:
+        # Without a built frontend the server answers the API only.
+        print(
+            f"Xenon API: {address}/api/health\n"
+            f"The interface is not built{f' at {static_dir}' if static_dir else ''}. "
+            "Build it with: (cd dashboard && npm install && npm run build)",
+            file=sys.stderr,
+        )
+    if ns.reload:
+        # uvicorn reloads only an app it imports by name. Hand the arguments
+        # to the factory through the environment, which the reloader
+        # subprocess inherits.
+        import json
+        import os
+
+        import pipelines_v2
+        from pipelines_v2.dashboard.server import SERVE_ARGS_ENV
+
+        os.environ[SERVE_ARGS_ENV] = json.dumps(
+            {key: (str(value) if isinstance(value, Path) else value) for key, value in kwargs.items()}
+        )
+        uvicorn.run(
+            "pipelines_v2.dashboard.server:create_app_from_env",
+            factory=True,
+            host=ns.host,
+            port=ns.port,
+            reload=True,
+            reload_dirs=[str(Path(pipelines_v2.__file__).resolve().parent)],
+        )
+        return 0
+
     from pipelines_v2.dashboard.server import create_app
 
-    config = load_workspace_config()
-    app = create_app(
-        local_root=Path(ns.local_catalog_root) if ns.local_catalog_root else None,
-        catalog_postgres_env=ns.catalog_postgres_env,
-        static_dir=Path(ns.static_dir) if ns.static_dir else config.dashboard_static_dir(),
-        cache_list_ttl=ns.cache_list_ttl,
-        cache_hot_ttl=ns.cache_hot_ttl,
-        cache_cold_ttl=ns.cache_cold_ttl,
-        cache_maxsize=ns.cache_maxsize,
-    )
-    uvicorn.run(app, host=ns.host, port=ns.port, reload=ns.reload)
+    app = create_app(**kwargs)
+    uvicorn.run(app, host=ns.host, port=ns.port)
     return 0
 
 

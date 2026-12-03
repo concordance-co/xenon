@@ -7,11 +7,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from safetensors.numpy import load_file, save_file
 
 from pipelines_v2.storage.artifacts import ArtifactManifest
 from pipelines_v2.storage.json import json_default
+from pipelines_v2.storage.finalization import atomic_replace
 from pipelines_v2.workflow.records import WorkflowRunRecord, WorkflowStepRecord
 
 
@@ -28,6 +30,21 @@ def _workflow_payload_summary(payload: Any) -> tuple[int, bool]:
             has_report = True
             break
     return len(steps), has_report
+
+
+def _step_file_stem(step_name: str) -> str:
+    """Return the one file name component that stores records for a step name.
+
+    A name that `WorkflowStep` accepts maps to itself. Every other character,
+    which includes path separators, is percent-encoded. A leading dot is encoded
+    too. No step name can address a path outside its run directory.
+    """
+    if not step_name:
+        raise ValueError("Workflow step record requires a step name")
+    stem = quote(step_name, safe="")
+    if stem.startswith("."):
+        stem = "%2E" + stem[1:]
+    return stem
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,18 +80,16 @@ class LocalArtifactStore:
     def write_safetensors(self, artifact_id: str, relative_path: str, tensors: dict[str, Any]) -> dict[str, Any]:
         path = self._resolve_inside_artifact(artifact_id, relative_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        save_file(tensors, str(tmp))
-        os.replace(tmp, path)
+        atomic_replace(path, lambda temporary: save_file(tensors, str(temporary)))
         return {"store": self.kind, "path": str(path), "format": "safetensors", "bytes": path.stat().st_size}
 
     def write_json(self, artifact_id: str, relative_path: str, payload: Any) -> dict[str, Any]:
         path = self._resolve_inside_artifact(artifact_id, relative_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, sort_keys=True, indent=2, default=json_default)
-        os.replace(tmp, path)
+        def write(temporary):
+            with temporary.open("w", encoding="utf-8") as stream:
+                json.dump(payload, stream, sort_keys=True, indent=2, default=json_default)
+        atomic_replace(path, write)
         return {
             "store": self.kind,
             "path": str(path),
@@ -242,7 +257,7 @@ class FileCatalog:
         return rows
 
     def record_workflow_step(self, record: WorkflowStepRecord) -> None:
-        path = self._workflow_steps_root(record.run_id) / f"{record.step_name}.json"
+        path = self._workflow_steps_root(record.run_id) / f"{_step_file_stem(record.step_name)}.json"
         previous: WorkflowStepRecord | None = None
         if path.exists():
             with path.open("r", encoding="utf-8") as f:

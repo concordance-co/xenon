@@ -59,6 +59,8 @@ export const api = {
 
   getRun: (runId: string) => req<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
 
+  getRunLive: (runId: string) => req<import("@/types/api").RunLive>(`/api/runs/${encodeURIComponent(runId)}/live`),
+
   getReportStatus: (runId: string) =>
     req<import("@/types/api").RunReportStatus>(
       `/api/runs/${encodeURIComponent(runId)}/report-status`,

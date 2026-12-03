@@ -172,8 +172,20 @@ def build_label_preview(
             samples=[],
         )
 
+    # A materialized dataset is in memory in full, so the distribution covers
+    # every row. A deferred dataset is resolved for `sample_size` rows only;
+    # the response then says it describes a sample.
+    if dataset.is_deferred:
+        tallied = sampled.examples
+        sampled_rows = len(tallied)
+        # Fewer rows than requested means the source has no more rows.
+        total_rows = sampled_rows if sampled_rows < sample_size else None
+    else:
+        tallied = dataset.examples
+        sampled_rows = len(tallied)
+        total_rows = sampled_rows
     distributions = _tally_labels(
-        sampled.examples,
+        tallied,
         source_step=origin_step.name if origin_step else None,
     )
     samples = [
@@ -189,7 +201,31 @@ def build_label_preview(
         labels=distributions,
         samples=samples,
         resolved_from_step=origin_step.name if origin_step and origin_step.name != target_step else None,
+        sampled_rows=sampled_rows,
+        total_rows=total_rows,
+        is_sample=total_rows is None or sampled_rows < total_rows,
     )
+
+
+def dataset_origin_step_name(
+    run: WorkflowRunRecord,
+    target_step: str,
+    source_step: str | None = None,
+) -> str | None:
+    """Return the name of the step whose dataset a preview of `target_step` reads.
+
+    Returns None when the payload cannot be rehydrated, the step is unknown,
+    or no single dataset is reachable.
+    """
+    try:
+        spec = WorkflowSpec.from_dict(run.workflow_payload)
+    except Exception:
+        return None
+    target = _find_step(spec, target_step)
+    if target is None:
+        return None
+    origin, _dataset, _alternates = _dataset_for_step(spec, target, source_step)
+    return origin.name if origin is not None else None
 
 
 # ---------------------------------------------------------------------------

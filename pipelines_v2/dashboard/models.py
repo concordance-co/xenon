@@ -18,12 +18,20 @@ from pydantic import BaseModel, Field
 
 
 class StepCounts(BaseModel):
+    """Step status histogram of one run.
+
+    `total` is the number of steps the workflow declares. The buckets sum to
+    `total`: a declared step with no step record counts as `pending`.
+    """
+
     total: int
     completed: int = 0
     failed: int = 0
     running: int = 0
     reused: int = 0
     pending: int = 0
+    blocked: int = 0
+    cancelled: int = 0
     other: int = 0
 
 
@@ -32,18 +40,41 @@ class RunSummary(BaseModel):
     workflow_name: str | None
     workflow_hash: str
     workflow_spec_hash: str
+    # Status as stored in the catalog. A run whose launching process died
+    # keeps `running` here; read `display_status` for what to show.
     status: str
+    # `stale` when `is_stale`, otherwise equal to `status`.
+    display_status: str = ""
+    # True when `status` is `running` and no activity was recorded for longer
+    # than the staleness threshold.
+    is_stale: bool = False
+    # Newest recorded activity (progress snapshot, else step record, else
+    # `started_at`; `finished_at` for a finished run).
+    last_activity_at: str | None = None
+    # "progress" | "step_record" | "started_at" | "finished_at"
+    last_activity_source: str | None = None
     started_at: str
     finished_at: str | None = None
     parent_run_id: str | None = None
     error: str | None = None
     step_counts: StepCounts
     has_report: bool = False
-    report_local: bool | None = None  # True/False/None(unknown)
+    # True: the report can be opened now. False: the run has a report step but
+    # no readable local report. None: the run has no report step.
+    report_local: bool | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.display_status:
+            self.display_status = self.status
 
 
 class RunsResponse(BaseModel):
     runs: list[RunSummary]
+    # Number of runs that match the filters, before `limit` is applied.
+    total: int = 0
+    # Problems that did not stop the response (for example: Postgres is
+    # configured but unreachable, so only local runs are listed).
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -57,9 +88,14 @@ class StepSummary(BaseModel):
     step_name: str
     step_index: int
     runner: str
+    # Status as stored (`pending` for a declared step with no step record).
     status: str
+    # `stale` for a step that reads `running` inside a stale or finished run,
+    # otherwise equal to `status`.
+    display_status: str = ""
     spec_kind: str | None = None
-    family: str | None = None
+    # Never null: an unmapped kind has the family `other`.
+    family: str = "other"
     artifact_id: str | None = None
     artifact_kind: str | None = None
     started_at: str | None = None
@@ -72,18 +108,27 @@ class StepSummary(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     resolved_depends_on: list[str] = Field(default_factory=list)
 
+    def model_post_init(self, __context: Any) -> None:
+        if not self.display_status:
+            self.display_status = self.status
+
 
 class DagNode(BaseModel):
     id: str
     step_name: str
     runner: str
     spec_kind: str | None = None
-    family: str | None = None
+    family: str = "other"
     status: str
+    display_status: str = ""
     artifact_id: str | None = None
     artifact_kind: str | None = None
     reused: bool = False
     runtime_app_id: str | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.display_status:
+            self.display_status = self.status
 
 
 class DagEdge(BaseModel):
@@ -92,13 +137,92 @@ class DagEdge(BaseModel):
     kind: Literal["declared", "resolved"] = "resolved"
 
 
+class PayloadStripInfo(BaseModel):
+    """What was removed from a `workflow_payload` before it was returned."""
+
+    # Number of embedded datasets whose `examples` list was removed.
+    datasets: int = 0
+    # Total number of removed examples. None when a count is unknown.
+    examples: int | None = None
+
+
 class RunDetail(BaseModel):
     run: RunSummary
+    # Embedded dataset examples are removed. Each stripped dataset has
+    # `examples: []` and `examples_stripped: {"count": N | null}`.
     workflow_payload: dict[str, Any]
+    # None when the payload had nothing to strip.
+    payload_stripped: PayloadStripInfo | None = None
     nodes: list[DagNode]
     edges: list[DagEdge]
     steps: list[StepSummary]
     report: RunReportStatus | None = None
+
+
+class RunPayload(BaseModel):
+    """Response of GET /api/runs/{run_id}/payload (the raw view)."""
+
+    run_id: str
+    workflow_payload: dict[str, Any]
+    payload_stripped: PayloadStripInfo | None = None
+
+
+# ---------------------------------------------------------------------------
+# Live progress (GET /api/runs/{run_id}/live)
+# ---------------------------------------------------------------------------
+
+
+class LiveStep(BaseModel):
+    step_name: str
+    step_index: int
+    spec_kind: str | None = None
+    family: str = "other"
+    status: str
+    display_status: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    # The fields below come from the step progress snapshot. They are null
+    # (`metrics` empty) when the step has no snapshot.
+    stage: str | None = None
+    message: str | None = None
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    runtime_app_id: str | None = None
+    runtime_kind: str | None = None
+    last_event_at: str | None = None
+
+
+class LiveEvent(BaseModel):
+    created_at: str
+    # None for a run-level event.
+    step_name: str | None = None
+    status: str | None = None
+    stage: str | None = None
+    message: str | None = None
+
+
+class RunLive(BaseModel):
+    run_id: str
+    workflow_name: str | None = None
+    status: str
+    display_status: str
+    is_stale: bool
+    last_activity_at: str | None = None
+    last_activity_source: str | None = None
+    # Seconds without activity after which a `running` run is stale.
+    stale_after_seconds: float
+    started_at: str
+    finished_at: str | None = None
+    error: str | None = None
+    step_counts: StepCounts
+    # One entry per declared step, in step order.
+    steps: list[LiveStep] = Field(default_factory=list)
+    # Newest first.
+    events: list[LiveEvent] = Field(default_factory=list)
+    # Server time of this response (UTC, ISO-8601).
+    server_time: str
+    # False when the catalog has no progress files for this run (for example
+    # a run recorded only in Postgres). Liveness then rests on step records.
+    progress_available: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +262,7 @@ class ResultTableSummary(BaseModel):
 class ResultSummary(BaseModel):
     headline: dict[str, Any] | None = None
     tables: list[ResultTableSummary] = Field(default_factory=list)
+    # True when the result file can be read now (`result_location == "local"`).
     raw_available: bool = False
 
 
@@ -187,7 +312,15 @@ class StepDetail(BaseModel):
     has_dataset: bool = False
     has_labels: bool = False
     has_artifact: bool = False
+    # True only when GET .../result returns `available: true` now.
     has_results: bool = False
+    # Where the step result is:
+    #   local   - a readable file on this machine (the artifact's own result
+    #             or the copy inside a local report)
+    #   remote  - recorded in a store this machine cannot read (Modal volume)
+    #   missing - recorded as a local file that no longer exists
+    #   none    - the step has no artifact or the artifact has no result
+    result_location: Literal["local", "remote", "missing", "none"] = "none"
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +405,13 @@ class LabelPreview(BaseModel):
     labels: list[LabelDistribution] = Field(default_factory=list)
     samples: list[LabelSample] = Field(default_factory=list)
     resolved_from_step: str | None = None
+    # Number of rows the distributions in `labels` were computed over.
+    sampled_rows: int | None = None
+    # Number of rows in the dataset. None when it is unknown (a deferred
+    # dataset is resolved for the sample only).
+    total_rows: int | None = None
+    # True when `labels` describes a sample, not the whole dataset.
+    is_sample: bool = False
 
 
 # ---------------------------------------------------------------------------

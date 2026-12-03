@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +72,12 @@ def build_llm_kwargs(
         llm_kwargs["max_num_batched_tokens"] = int(engine.max_num_batched_tokens)
     if bool(engine.async_scheduling):
         llm_kwargs["async_scheduling"] = True
+    if engine.dtype is not None:
+        llm_kwargs["dtype"] = engine.dtype
+    if engine.revision is not None:
+        llm_kwargs["revision"] = engine.revision
+    if engine.model_seed is not None:
+        llm_kwargs["seed"] = engine.model_seed
     llm_kwargs.update(engine.extra_llm_kwargs())
     reasoning_parser = (engine.reasoning_parser or "").strip()
     if not reasoning_parser and "qwen3" in str(engine.model_id).lower():
@@ -85,6 +92,22 @@ def build_activation_bank_runtime_payload(
     activation_bank: Mapping[str, Any],
     resolved_cases: list[dict[str, Any]],
 ) -> dict[int, dict[str, Any]]:
+    coordinates = activation_bank.get("residual_coordinates")
+    if isinstance(spec.patch, InterchangePatch):
+        if isinstance(coordinates, Mapping) and coordinates.get("layer_indexing") == "vllm_aux":
+            missing = set(spec.patch.write_site.layers) - set(spec.patch.source_layer_map)
+            if missing:
+                raise ValueError(
+                    "Legacy vllm_aux activation bank requires an explicit source_layer_map for every "
+                    "write block; equal labels do not imply equal boundaries. "
+                    "See platform/residual_layer_indexing.md."
+                )
+        elif not isinstance(coordinates, Mapping):
+            warnings.warn(
+                "Activation bank has no residual coordinate provenance. Historical vLLM captures "
+                "may use auxiliary indices; verify source_layer_map before interpreting this write.",
+                UserWarning, stacklevel=2,
+            )
     layers_payload = activation_bank["layers"]
     keys: set[str] = set()
     keys.update(item["donor"].key for item in resolved_cases)
@@ -261,6 +284,8 @@ def unpaired_request_payload(
         payload["match_projected_norm"] = bool(spec.patch.match_projected_norm)
     if hasattr(spec.patch, "centroid_name"):
         payload["centroid_name"] = str(spec.patch.centroid_name)
+    if isinstance(spec.patch, AddDirectionPatch):
+        payload["direction_uses_subspace"] = bool(spec.patch.uses_subspace())
     return payload
 
 

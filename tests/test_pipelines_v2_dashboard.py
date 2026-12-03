@@ -242,21 +242,26 @@ def test_build_run_detail_includes_unexecuted_steps_as_pending() -> None:
     assert any(e.source == "cap" and e.target == "probe" for e in detail.edges)
 
 
-def test_server_cache_put_prunes_expired_and_oldest() -> None:
-    from pipelines_v2.dashboard.server import _put_server_cache
-    import time
+def test_server_caches_prune_expired_and_oldest() -> None:
+    """The server caches are `_TTLCache` instances: locked, LRU, with TTLs."""
+    from pipelines_v2.dashboard.caching import _MISS, _TTLCache
+    from pipelines_v2.dashboard.server import _DashboardAppState
 
-    cache: dict[str, tuple[float, str]] = {
-        "expired": (0.0, "old"),
-        "keep": (time.perf_counter() + 1_000.0, "keep"),
-    }
-    _put_server_cache(cache, key="new", value="fresh", ttl_seconds=10.0, maxsize=2)
+    state = _DashboardAppState()
+    for cache in (state.runs_cache, state.run_bundle_cache, state.run_core_cache, state.live_cache):
+        assert isinstance(cache, _TTLCache)
 
-    assert "expired" not in cache
-    assert list(cache.keys()) == ["keep", "new"]
+    cache = _TTLCache(maxsize=2)
+    cache.put("expired", "old", -1.0)
+    cache.put("keep", "keep", 1_000.0)
+    assert cache.get("expired") is _MISS
+    assert cache.live_entries() == 1
 
-    _put_server_cache(cache, key="newer", value="fresh2", ttl_seconds=10.0, maxsize=2)
-    assert list(cache.keys()) == ["new", "newer"]
+    cache.put("new", "fresh", 10.0)
+    cache.put("newer", "fresh2", 10.0)
+    assert cache.get("keep") is _MISS, "the oldest entry is evicted at maxsize"
+    assert cache.get("new") == "fresh"
+    assert cache.get("newer") == "fresh2"
 
 
 def test_deferred_preview_cache_key_includes_bound_artifact_id() -> None:
@@ -594,21 +599,45 @@ def test_cached_catalog_hits_inner_once_for_repeat_reads(tmp_path: Path) -> None
     counting = Counting(primary)
     cached = CachedCatalog(counting, list_ttl=60.0, hot_ttl=60.0, cold_ttl=60.0)
 
-    # Repeat list_workflow_runs → hits inner exactly once.
+    # Full run records are never cached: a record embeds its datasets, and a
+    # cached list of them kept GBs alive. Every call reads through.
     cached.list_workflow_runs()
     cached.list_workflow_runs()
-    cached.list_workflow_runs()
-    assert counting.runs_calls == 1
+    assert counting.runs_calls == 2
 
-    # list_workflow_runs also seeds load_workflow_run so follow-up is free.
     cached.load_workflow_run("rA")
     cached.load_workflow_run("rA")
-    assert counting.load_calls == 0
+    assert counting.load_calls == 2
+    assert not any(
+        isinstance(key, tuple) and key[0] in {"list_workflow_runs", "load_workflow_run"}
+        for key in cached._cache._data
+    )
+
+    # Artifact manifests are write-once, so hits stay cached.
+    primary.record_artifact(
+        ArtifactManifest.from_dict(
+            {
+                "artifact_id": "a_cached",
+                "artifact_kind": "probe",
+                "schema_version": 1,
+                "operation_spec_hash": "h",
+                "created_at": "2026-04-15T00:00:00Z",
+                "engine": {},
+                "runner": {},
+                "input_artifact_refs": [],
+                "example_coverage": {},
+                "storage_refs": {},
+            }
+        )
+    )
+    assert cached.load_artifact("a_cached").artifact_id == "a_cached"
+    assert cached.load_artifact("a_cached").artifact_id == "a_cached"
+    assert counting.artifact_calls == 1
 
     # Miss responses are cached for a short window (miss_ttl) — repeats still hit once.
     cached.load_artifact("nope")
     cached.load_artifact("nope")
-    assert counting.artifact_calls == 1
+    assert counting.artifact_calls == 2
 
     stats = cached.stats()
     assert stats["hits"] > 0
@@ -719,8 +748,12 @@ def test_runs_endpoint_uses_pg_counts_fast_path(tmp_path: Path) -> None:
     assert runs["run_pg_0"]["step_counts"]["total"] == 2
     assert runs["run_pg_1"]["step_counts"]["failed"] == 1
     assert runs["run_pg_1"]["step_counts"]["completed"] == 1
-    # run_pg_2 isn't returned by step_status_counts → empty counts.
-    assert runs["run_pg_2"]["step_counts"]["total"] == 0
+    # run_pg_2 isn't returned by step_status_counts → no recorded steps. The
+    # total is still the declared step count (known from the local summary),
+    # and every declared step without a record is pending.
+    assert runs["run_pg_2"]["step_counts"]["total"] == 2
+    assert runs["run_pg_2"]["step_counts"]["pending"] == 2
+    assert resp.json()["total"] == 3
     # Lightweight list fired once, aggregated counts fired once with all ids.
     assert fake.light_calls == 1
     assert len(fake.calls) == 1

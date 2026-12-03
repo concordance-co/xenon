@@ -97,7 +97,7 @@ def test_vllm_session_builds_superset_runtime_for_capture_generation_and_patchin
         assert kwargs["additional_config"]["xenon_activation_patch_compiled_operator"] == "subspace"
         assert kwargs["speculative_config"]["draft_model_config"]["hf_config"][
             "eagle_aux_hidden_state_layer_ids"
-        ] == [0, 2]
+        ] == [1, 3]
         assert kwargs["kv_transfer_config"]["kv_connector"] == "ExampleHiddenStatesConnector"
         assert "kv_connector_module_path" not in kwargs["kv_transfer_config"]
         assert reasoning_parser == "qwen3"
@@ -162,3 +162,103 @@ def test_activation_patch_runner_preserves_vllm_deferred_state_correction(
     )
 
     assert runner._update_states(scheduler_output) is correction
+
+
+def test_session_rejects_overlong_prompt_before_loading_weights(monkeypatch):
+    import sys
+    import pytest
+    from contextlib import nullcontext
+    from pipelines_v2.core.types import SpecValidationError
+    from pipelines_v2.engine.vllm.session import build_vllm_session_runtime
+
+    tokenizer = lambda text, **kwargs: SimpleNamespace(input_ids=list(range(len(text))))
+    calls = []
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer),
+    ))
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=lambda **kwargs: calls.append(kwargs)))
+    monkeypatch.setattr("pipelines_v2.engine.vllm.model_load_progress.enable_model_load_progress", lambda *args: None)
+    monkeypatch.setattr("pipelines_v2.engine.vllm.model_load_progress.model_load_progress_monitor", lambda *args: nullcontext())
+    engine = VLLMEngine(model_id="test", max_model_len=4)
+    spec = GenerationRunSpec(
+        engine=engine, dataset=Dataset.from_examples([Example(key="too_long", prompt="abcdef")]),
+        generation=GenerationSpec(enabled=True, max_tokens=1),
+    )
+    with pytest.raises(SpecValidationError, match="too_long"):
+        build_vllm_session_runtime(engine=engine, specs=(spec,))
+    # A resolved batch must also be checked when the session's original specs were deferred.
+    with pytest.raises(SpecValidationError, match="too_long"):
+        build_vllm_session_runtime(engine=engine, specs=(), preflight_spec=spec)
+    assert calls == []
+
+
+def test_reused_session_checks_new_batches_before_generation(monkeypatch):
+    import pytest
+    from pipelines_v2.core.types import SpecValidationError
+    from pipelines_v2.engine.vllm.capture import run_vllm_capture_with_runtime
+
+    engine = VLLMEngine(model_id="test", max_model_len=4)
+    spec = CaptureSpec(
+        engine=engine, dataset=Dataset.from_examples([Example(key="late_long", prompt="abcdef")]),
+        generation=GenerationSpec(enabled=True, max_tokens=1),
+    )
+    runtime = SimpleNamespace(
+        engine=engine,
+        tokenizer=lambda text, **kwargs: SimpleNamespace(input_ids=list(range(len(text)))),
+    )
+    monkeypatch.setattr("pipelines_v2.engine.vllm.capture._run_vllm_capture_loaded",
+                        lambda **kwargs: pytest.fail("Overlong prompt reached generation"))
+    with pytest.raises(SpecValidationError, match="late_long"):
+        run_vllm_capture_with_runtime(runtime=runtime, spec=spec)
+
+
+def test_single_step_capture_and_generation_load_the_engine_dtype_revision_and_seed(monkeypatch):
+    import sys
+    import pytest
+    from contextlib import nullcontext
+
+    class _StopBeforeLoad(Exception):
+        pass
+
+    calls = []
+
+    def _fake_llm(**kwargs):
+        calls.append(kwargs)
+        raise _StopBeforeLoad()
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *args, **kwargs: object()),
+    ))
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=_fake_llm))
+    monkeypatch.setattr("pipelines_v2.engine.vllm.capture._preflight_spec_prompt_lengths", lambda **kwargs: None)
+    monkeypatch.setattr("pipelines_v2.engine.vllm.model_load_progress.enable_model_load_progress", lambda *args: None)
+    monkeypatch.setattr("pipelines_v2.engine.vllm.model_load_progress.model_load_progress_monitor", lambda *args: nullcontext())
+    engine = VLLMEngine(
+        model_id="Qwen/Qwen3-0.6B", dtype="float32", revision="deadbeef", model_seed=7,
+        enable_prefix_caching=False, extra={"attention_backend": "FLASH_ATTN"},
+    )
+    dataset = Dataset.from_examples([Example(key="a", prompt="hi")])
+    capture = CaptureSpec(
+        engine=engine, dataset=dataset, generation=GenerationSpec(enabled=True, max_tokens=1),
+    )
+    generation = GenerationRunSpec(
+        engine=engine, dataset=dataset, generation=GenerationSpec(enabled=True, max_tokens=1),
+    )
+
+    with pytest.raises(_StopBeforeLoad):
+        engine.capture(capture)
+    with pytest.raises(_StopBeforeLoad):
+        engine.generate(generation)
+
+    # semantic_identity() records these fields, so the single-step path must load them.
+    identity = engine.semantic_identity()
+    assert (identity["dtype"], identity["revision"], identity["model_seed"]) == ("float32", "deadbeef", 7)
+    session_kwargs, _, tempdir = build_vllm_session_llm_kwargs(engine=engine, specs=(capture,))
+    assert tempdir is None
+    for standalone_kwargs in calls:
+        assert standalone_kwargs["dtype"] == "float32"
+        assert standalone_kwargs["revision"] == "deadbeef"
+        assert standalone_kwargs["seed"] == 7
+        # One helper builds both paths, so they cannot diverge.
+        assert standalone_kwargs == session_kwargs
+    assert len(calls) == 2

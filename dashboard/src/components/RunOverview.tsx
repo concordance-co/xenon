@@ -279,8 +279,8 @@ function SiteMicroVisual({
           className={[
             "px-1 py-[1px] rounded-[2px] border uppercase tracking-widest text-[0.58rem]",
             isMoE
-              ? "border-fuchsia-400/40 text-fuchsia-300"
-              : "border-amber-400/40 text-amber-300",
+              ? "border-ink-600 text-ink-200"
+              : "border-ink-600 text-ink-200",
           ].join(" ")}
         >
           {isMoE ? "moe" : "residual"}
@@ -327,7 +327,7 @@ function LayerStrip({
             className={[
               "rounded-sm min-w-[2px] relative",
               hit
-                ? "bg-amber-400/80 h-full flex items-center justify-center flex-[3]"
+                ? "bg-ink-50 h-full flex items-center justify-center flex-[3]"
                 : "bg-ink-800 h-1/2 flex-1",
             ].join(" ")}
           >
@@ -1052,9 +1052,9 @@ function BarChart({
           const frac = Math.max(0.04, Math.min(1, Math.abs(b.value) / max));
           const color =
             b.group === "within"
-              ? "bg-amber-400/60"
+              ? "bg-ink-200"
               : b.group === "transfer"
-                ? "bg-sky-400/60"
+                ? "bg-neg/70"
                 : "bg-accent/60";
           return (
             <li

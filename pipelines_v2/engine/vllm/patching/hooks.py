@@ -25,11 +25,14 @@ from .base import (
     default_compiled_patch_max_tokens,
     debug_panic,
     find_decoder_layers,
-    infer_layer_hidden_dim,
     infer_model_device,
     unwrap_model,
 )
-from .state import _ensure_batch_runtime_state_buffers, _ensure_batch_tensor_stats_buffers
+from .state import (
+    _ensure_batch_runtime_state_buffers,
+    _ensure_batch_tensor_stats_buffers,
+    placeholder_subspace,
+)
 
 
 def _bind_activation_patch_layer_instance(owner_model: Any, *, layer_idx: int, layer: Any) -> None:
@@ -110,17 +113,8 @@ def init_activation_patching(model: Any) -> None:
     model._v2_activation_patch_initialized = True
     model._v2_activation_patch_bank = {}
     device = infer_model_device(model) or torch.device("cpu")
-    placeholder_subspace: dict[int, dict[str, Any]] = {}
-    for layer_idx, layer in find_decoder_layers(model).items():
-        hidden_dim = infer_layer_hidden_dim(layer)
-        placeholder_subspace[int(layer_idx)] = {
-            "mean": torch.zeros((hidden_dim,), device=device, dtype=torch.float32),
-            "scale": torch.ones((hidden_dim,), device=device, dtype=torch.float32),
-            "safe_scale": torch.ones((hidden_dim,), device=device, dtype=torch.float32),
-            "components": torch.empty((0, hidden_dim), device=device, dtype=torch.float32),
-            "named_components": {},
-        }
-    model._v2_activation_patch_subspace = placeholder_subspace
+    placeholders = placeholder_subspace(model, device=device)
+    model._v2_activation_patch_subspace = placeholders
     model._v2_activation_patch_directions = {}
     model._v2_activation_patch_centroids = {}
     model._v2_activation_patch_batch_specs = []
@@ -129,7 +123,7 @@ def init_activation_patching(model: Any) -> None:
     model._v2_activation_patch_batch_runtime_state = {}
     model._v2_activation_patch_batch_tensor_stats = {}
     model._v2_activation_patch_compiled_operator_hint = ""
-    for layer_idx, layer_payload in placeholder_subspace.items():
+    for layer_idx, layer_payload in placeholders.items():
         _ensure_batch_tensor_stats_buffers(
             model,
             layer_idx=int(layer_idx),

@@ -81,13 +81,64 @@ def missing_patch_stats(
     return payload
 
 
+_GENERATION_OUTPUT_FIELDS = (
+    "generated_text",
+    "generated_token_ids",
+    "finish_reason",
+    "reasoning_text",
+    "structured_output",
+)
+
+
+def patch_write_issue(*, spec: PatchedGenerationSpec, patch_stats: Mapping[str, Any]) -> str:
+    """Return why a request was not patched at every write layer, or ``""``.
+
+    A write layer is applied only when its stats, and the stats of each of its
+    prefill chunks, report ``status == "ok"``. A layer with no stats counts as
+    ``missing_runtime_stats``.
+    """
+    issues: list[str] = []
+    for write_layer in spec.patch.write_site.layers:
+        layer_stats = patch_stats.get(str(int(write_layer)))
+        if not isinstance(layer_stats, Mapping):
+            issues.append(f"layer {int(write_layer)}: missing_runtime_stats")
+            continue
+        chunk_stats = layer_stats.get("chunk_stats")
+        chunks = [item for item in chunk_stats if isinstance(item, Mapping)] if isinstance(chunk_stats, list) else []
+        for item in chunks or [layer_stats]:
+            status = str(item.get("status") or "unknown")
+            if status == "ok":
+                continue
+            reason = str(item.get("reason") or "")
+            issues.append(f"layer {int(write_layer)}: {status}" + (f" ({reason})" if reason else ""))
+            break
+    return "; ".join(issues)
+
+
+def mark_unapplied_patch(row: dict[str, Any], *, spec: PatchedGenerationSpec) -> dict[str, Any]:
+    """Mark ``row`` as skipped unless every write layer reports an applied patch.
+
+    The generation of such a request is not a patched result. Its output fields
+    are removed, as in ``ToyEngine`` skip rows. ``patch_stats`` keeps the detail.
+    """
+    issue = patch_write_issue(spec=spec, patch_stats=row.get("patch_stats") or {})
+    if not issue:
+        return row
+    marked = {key: value for key, value in row.items() if key not in _GENERATION_OUTPUT_FIELDS}
+    marked["status"] = "skipped"
+    marked["skip_reason"] = f"patch was not applied at every write layer: {issue}"
+    return marked
+
+
 def iter_batches(items: list[dict[str, Any]], batch_size: int) -> list[list[dict[str, Any]]]:
     return [items[index : index + batch_size] for index in range(0, len(items), batch_size)]
 
 
 __all__ = [
     "iter_batches",
+    "mark_unapplied_patch",
     "missing_patch_stats",
     "normalize_generation_output",
+    "patch_write_issue",
     "stats_for_request",
 ]

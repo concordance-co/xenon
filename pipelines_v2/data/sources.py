@@ -12,7 +12,7 @@ from typing import Any, Iterable, Mapping, Protocol, Sequence
 from urllib.request import urlopen
 
 from pipelines_v2.core.types import RuntimeSecret
-from pipelines_v2.data.datasets import Dataset
+from pipelines_v2.data.datasets import Dataset, json_safe_record_value
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 logger = logging.getLogger(__name__)
@@ -308,6 +308,7 @@ class PostgresSource:
         prompt_column: str,
         example_key_column: str,
         prompt_hash_column: str | None = None,
+        images_column: str | None = None,
         label_columns: Sequence[str] = (),
         case_columns: Sequence[str] = (),
         case_key_column: str | None = None,
@@ -320,12 +321,20 @@ class PostgresSource:
         """Fetch a dataset from either a relation or a SQL query.
 
         Exactly one of ``table`` or ``sql`` must be provided. ``sql`` is wrapped
-        as a subquery so the dataset column projection and optional outer limit
-        remain under library control.
+        as a subquery so the dataset column projection, row order, and optional
+        outer limit remain under library control.
+
+        Rows are ordered by ``example_key_column``. ``limit`` keeps the first
+        rows in that order, so ``fetch_label_values`` and ``iter_dataset_batches``
+        select the same rows. An ``ORDER BY`` inside ``sql`` does not control
+        which rows ``limit`` keeps; put ``ORDER BY ... LIMIT`` inside ``sql`` to
+        choose rows by another order.
         """
         import psycopg
         from psycopg.rows import dict_row
 
+        if images_column and execution_shard is not None:
+            raise ValueError("Image rows must shard by resolved execution identity, not SQL prompt hash")
         dataset_query = _postgres_dataset_query(
             table=table,
             sql=sql,
@@ -335,7 +344,7 @@ class PostgresSource:
             label_columns=label_columns,
             case_columns=case_columns,
             case_key_column=case_key_column,
-            metadata_columns=metadata_columns,
+            metadata_columns=(*metadata_columns, *([images_column] if images_column else [])),
             limit=limit,
             execution_shard=execution_shard,
         )
@@ -360,6 +369,7 @@ class PostgresSource:
 
         return Dataset.from_records(
             records,
+            images_column=images_column,
             prompt_column=prompt_column,
             example_key_column=example_key_column,
             prompt_hash_column=prompt_hash_column,
@@ -380,6 +390,7 @@ class PostgresSource:
         prompt_column: str,
         example_key_column: str,
         prompt_hash_column: str | None = None,
+        images_column: str | None = None,
         label_columns: Sequence[str] = (),
         case_columns: Sequence[str] = (),
         case_key_column: str | None = None,
@@ -421,7 +432,12 @@ class PostgresSource:
             len(records),
             time.monotonic() - start,
         )
-        return {str(record[example_key_column]): record[label_name] for record in records}
+        return {
+            str(record[example_key_column]): json_safe_record_value(
+                record[label_name], column=label_name, example_key=record[example_key_column]
+            )
+            for record in records
+        }
 
     def iter_dataset_batches(
         self,
@@ -432,6 +448,7 @@ class PostgresSource:
         prompt_column: str,
         example_key_column: str,
         prompt_hash_column: str | None = None,
+        images_column: str | None = None,
         label_columns: Sequence[str] = (),
         case_columns: Sequence[str] = (),
         case_key_column: str | None = None,
@@ -441,54 +458,70 @@ class PostgresSource:
         id: str | None = None,
         execution_shard: Mapping[str, int] | None = None,
     ) -> Iterable[Dataset]:
-        """Stream a Postgres dataset as materialized ``Dataset`` batches."""
+        """Stream a Postgres dataset as materialized ``Dataset`` batches.
+
+        Pages use keyset paging on ``example_key_column``: each page reads the
+        rows after the last key of the page before. The batches hold the same
+        rows in the same order as ``fetch_dataset`` with the same arguments.
+        The example key column must be non-null and unique; a NULL key raises
+        before the first batch because keyset paging would skip that row.
+        """
         import psycopg
         from psycopg.rows import dict_row
 
         batch_size = int(batch_size)
         if batch_size <= 0:
             raise ValueError("PostgresSource.iter_dataset_batches requires batch_size > 0")
-        dataset_query = _postgres_dataset_query(
-            table=table,
-            sql=sql,
-            prompt_column=prompt_column,
-            example_key_column=example_key_column,
-            prompt_hash_column=prompt_hash_column,
-            label_columns=label_columns,
-            case_columns=case_columns,
-            case_key_column=case_key_column,
-            metadata_columns=metadata_columns,
-            limit=limit,
-            execution_shard=execution_shard,
-        )
+        if images_column and execution_shard is not None:
+            raise ValueError("Image rows must shard by resolved execution identity, not SQL prompt hash")
+
+        null_key_sql = _postgres_null_key_query(table=table, sql=sql, example_key_column=example_key_column)
+        with psycopg.connect(self._resolved_url(), row_factory=dict_row) as conn:
+            if conn.execute(null_key_sql, []).fetchall():
+                raise ValueError(
+                    f"Example key column {example_key_column!r} holds NULL; "
+                    "streamed Postgres datasets need non-null example keys"
+                )
 
         page_index = 0
-        offset = 0
-        page_order_columns = list(dict.fromkeys([*([prompt_hash_column] if prompt_hash_column else []), example_key_column]))
-        page_order_sql = ", ".join(
-            f"pipelines_v2_dataset_page.{_quote_identifier(column)}" for column in page_order_columns
-        )
-        paged_sql = (
-            f"SELECT * FROM ({dataset_query.sql}) AS pipelines_v2_dataset_page "
-            f"ORDER BY {page_order_sql} LIMIT %s OFFSET %s"
-        )
-        while True:
+        after_key: Any = None
+        remaining = int(limit) if limit is not None else None
+        while remaining is None or remaining > 0:
+            page_size = batch_size if remaining is None else min(batch_size, remaining)
+            # The extra row shows whether a later page exists. It also exposes a
+            # duplicate key at the page boundary, which keyset paging would skip.
+            dataset_query = _postgres_dataset_query(
+                table=table,
+                sql=sql,
+                prompt_column=prompt_column,
+                example_key_column=example_key_column,
+                prompt_hash_column=prompt_hash_column,
+                label_columns=label_columns,
+                case_columns=case_columns,
+                case_key_column=case_key_column,
+                metadata_columns=(*metadata_columns, *([images_column] if images_column else [])),
+                limit=page_size + 1,
+                execution_shard=execution_shard,
+                after_key=after_key,
+            )
             with psycopg.connect(self._resolved_url(), row_factory=dict_row) as conn:
-                records = conn.execute(
-                    paged_sql,
-                    [*dataset_query.params, batch_size, offset],
-                ).fetchall()
+                fetched = conn.execute(dataset_query.sql, dataset_query.params).fetchall()
+            records = fetched[:page_size]
             if not records:
                 break
+            last_key = records[-1][example_key_column]
+            if len(fetched) > page_size and fetched[page_size][example_key_column] == last_key:
+                raise ValueError(f"Duplicate example keys: {[str(last_key)]}")
             logger.info(
-                "Fetched Postgres dataset batch name=%s rows=%s batch_index=%s offset=%s",
+                "Fetched Postgres dataset batch name=%s rows=%s batch_index=%s after_key=%s",
                 name or dataset_query.default_name,
                 len(records),
                 page_index,
-                offset,
+                after_key,
             )
             yield Dataset.from_records(
                 records,
+                images_column=images_column,
                 prompt_column=prompt_column,
                 example_key_column=example_key_column,
                 prompt_hash_column=prompt_hash_column,
@@ -499,10 +532,12 @@ class PostgresSource:
                 id=id,
                 name=name or dataset_query.default_name,
             )
-            if len(records) < batch_size:
+            if len(fetched) <= page_size:
                 break
             page_index += 1
-            offset += batch_size
+            after_key = last_key
+            if remaining is not None:
+                remaining -= len(records)
 
     def connection_url(self) -> str:
         """Resolve the concrete connection string for local runtime use."""
@@ -813,6 +848,56 @@ def _postgres_prompt_hash_shard_predicate(
     return f"MOD({value_expr}, %s) = %s"
 
 
+def _postgres_source_sql(*, table: str | None, sql: str | None) -> tuple[str, str]:
+    """Return the ``FROM`` item and the default dataset name for a table or a SQL query."""
+    if table is not None:
+        return _quote_relation(table), str(table)
+    assert sql is not None
+    return f"({_normalize_sql_query(sql)})", "postgres_query"
+
+
+def _postgres_null_key_query(*, table: str | None, sql: str | None, example_key_column: str) -> str:
+    if bool(table) == bool(sql):
+        raise ValueError("PostgresSource.iter_dataset_batches requires exactly one of table or sql")
+    source_sql, _ = _postgres_source_sql(table=table, sql=sql)
+    return f"SELECT 1 FROM {source_sql} AS src WHERE src.{_quote_identifier(example_key_column)} IS NULL LIMIT 1"
+
+
+def _postgres_filter_order_limit(
+    *,
+    example_key_column: str,
+    prompt_hash_column: str | None,
+    limit: int | None,
+    execution_shard: Mapping[str, int] | None,
+    after_key: Any = None,
+) -> tuple[str, list[Any]]:
+    """Return the ``WHERE ... ORDER BY ... LIMIT`` suffix shared by every Postgres dataset query.
+
+    Every query orders by the example key. A limit, a keyset page (``after_key``),
+    and a label fetch therefore select rows from the same deterministic order.
+    """
+    key_sql = f"src.{_quote_identifier(example_key_column)}"
+    predicates: list[str] = []
+    params: list[Any] = []
+    shard_predicate = _postgres_prompt_hash_shard_predicate(
+        prompt_hash_column=prompt_hash_column,
+        execution_shard=execution_shard,
+    )
+    if shard_predicate is not None:
+        assert execution_shard is not None
+        predicates.append(shard_predicate)
+        params.extend([int(execution_shard["count"]), int(execution_shard["index"])])
+    if after_key is not None:
+        predicates.append(f"{key_sql} > %s")
+        params.append(after_key)
+    suffix = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+    suffix += f" ORDER BY {key_sql}"
+    if limit is not None:
+        suffix += " LIMIT %s"
+        params.append(limit)
+    return suffix, params
+
+
 def _postgres_dataset_query(
     *,
     table: str | None,
@@ -826,6 +911,7 @@ def _postgres_dataset_query(
     metadata_columns: Sequence[str],
     limit: int | None,
     execution_shard: Mapping[str, int] | None,
+    after_key: Any = None,
 ) -> _PostgresDatasetQuery:
     if bool(table) == bool(sql):
         raise ValueError("PostgresSource.fetch_dataset requires exactly one of table or sql")
@@ -841,27 +927,15 @@ def _postgres_dataset_query(
     ]
     unique_columns = list(dict.fromkeys(columns))
     select_sql = ", ".join(_quote_identifier(column) for column in unique_columns)
-    if table is not None:
-        source_sql = _quote_relation(table)
-        default_name = str(table)
-    else:
-        assert sql is not None
-        base_sql = _normalize_sql_query(sql)
-        source_sql = f"({base_sql})"
-        default_name = "postgres_query"
-    query = f"SELECT {select_sql} FROM {source_sql} AS src"
-    params: list[Any] = []
-    shard_predicate = _postgres_prompt_hash_shard_predicate(
+    source_sql, default_name = _postgres_source_sql(table=table, sql=sql)
+    suffix, params = _postgres_filter_order_limit(
+        example_key_column=example_key_column,
         prompt_hash_column=prompt_hash_column,
+        limit=limit,
         execution_shard=execution_shard,
+        after_key=after_key,
     )
-    if shard_predicate is not None:
-        query += f" WHERE {shard_predicate}"
-        assert execution_shard is not None
-        params.extend([int(execution_shard["count"]), int(execution_shard["index"])])
-    if limit is not None:
-        query += " LIMIT %s"
-        params.append(limit)
+    query = f"SELECT {select_sql} FROM {source_sql} AS src{suffix}"
     return _PostgresDatasetQuery(sql=query, params=params, default_name=default_name)
 
 
@@ -880,27 +954,14 @@ def _postgres_label_query(
 
     unique_columns = list(dict.fromkeys([example_key_column, label_name, *([prompt_hash_column] if prompt_hash_column else [])]))
     select_sql = ", ".join(_quote_identifier(column) for column in unique_columns)
-    if table is not None:
-        source_sql = _quote_relation(table)
-        default_name = str(table)
-    else:
-        assert sql is not None
-        base_sql = _normalize_sql_query(sql)
-        source_sql = f"({base_sql})"
-        default_name = "postgres_query"
-    query = f"SELECT {select_sql} FROM {source_sql} AS src"
-    params: list[Any] = []
-    shard_predicate = _postgres_prompt_hash_shard_predicate(
+    source_sql, default_name = _postgres_source_sql(table=table, sql=sql)
+    suffix, params = _postgres_filter_order_limit(
+        example_key_column=example_key_column,
         prompt_hash_column=prompt_hash_column,
+        limit=limit,
         execution_shard=execution_shard,
     )
-    if shard_predicate is not None:
-        query += f" WHERE {shard_predicate}"
-        assert execution_shard is not None
-        params.extend([int(execution_shard["count"]), int(execution_shard["index"])])
-    if limit is not None:
-        query += " LIMIT %s"
-        params.append(limit)
+    query = f"SELECT {select_sql} FROM {source_sql} AS src{suffix}"
     return _PostgresDatasetQuery(sql=query, params=params, default_name=default_name)
 
 
