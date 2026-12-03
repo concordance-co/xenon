@@ -96,8 +96,16 @@ def validate_compiled_patch_smoke(*, patched: Any) -> dict[str, Any]:
     if not ok_rows:
         failures.append("patched generation returned no ok rows")
 
-    for row in ok_rows:
+    # The engine marks a request whose patch was not applied as "skipped" and
+    # keeps its patch_stats. Such a row must fail this validation. A row that
+    # was skipped before its request ran has no patch_stats and is not checked.
+    for row in (dict(row) for row in rows):
         row_key = str(row.get("example_key") or row.get("case_key") or "<unknown>")
+        row_status = str(row.get("status") or "ok")
+        if row_status != "ok":
+            if not row.get("patch_stats"):
+                continue
+            failures.append(f"{row_key}: row status={row_status!r} skip_reason={str(row.get('skip_reason') or '')!r}")
         patch_stats = row.get("patch_stats")
         if not isinstance(patch_stats, dict) or not patch_stats:
             failures.append(f"{row_key}: missing patch_stats")

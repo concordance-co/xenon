@@ -820,3 +820,389 @@ def test_harvest_repairs_add_direction_strength_from_runtime_buffers() -> None:
 
     assert stats[0]["strength"] == pytest.approx(2.0)
     assert stats[0]["direction_norm_raw"] == pytest.approx(float(torch.linalg.vector_norm(inputs["direction_raw"])))
+
+
+class _ResidualPathCustomOp:
+    """Dispatch like ActivationPatchHiddenStatesOp for the residual-path mode."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        assert int(args[1]) == operator_mode_id(RESIDUAL_PATH_OPERATOR)
+        return torch.ops.xenon_activation_patch_v2.residual_path_batch(
+            args[0],
+            args[5],
+            args[7],
+            args[6],
+            kwargs["batch_residual_path_transport_modes"],
+            kwargs["batch_residual_path_replace_alphas"],
+            args[11],
+            args[12],
+            args[13],
+        )
+
+
+def _residual_path_model(*, compiled: bool) -> Any:
+    model = SimpleNamespace(
+        _v2_activation_patch_initialized=True,
+        _v2_activation_patch_device=torch.device("cpu"),
+        _v2_activation_patch_bank={},
+        _v2_activation_patch_subspace={},
+        _v2_activation_patch_directions={},
+        _v2_activation_patch_centroids={},
+        _v2_activation_patch_batch_runtime_state={},
+        _v2_activation_patch_batch_tensor_stats={},
+        _v2_activation_patch_stats_by_req={},
+        _v2_activation_patch_force_custom_op_presence=compiled,
+        _v2_activation_patch_compiled_operator_hint="",
+    )
+    register_activation_patch_bank(
+        model,
+        {
+            0: {
+                "donor": {"values": (_hidden() * 2.0 + 1.0).tolist(), "token_count": 6},
+                "target": {"values": _hidden().tolist(), "token_count": 6},
+            }
+        },
+    )
+    return model
+
+
+def _residual_path_batch_specs(query_positions: list[int]) -> list[dict[str, Any]]:
+    return [
+        {
+            "req_id": "req-path",
+            "patch_spec": {
+                "operator": RESIDUAL_PATH_OPERATOR,
+                "target_layers": [0],
+                "query_positions": query_positions,
+                "donor_example_key": "donor",
+                "donor_positions": [0, 1],
+                "target_read_positions": [0, 1],
+                "example_key": "target",
+                "transport": "replace",
+                "path_edges": [{"source_layer": 0, "write_layer": 0, "weight": 1.0}],
+                "strength": 0.5,
+            },
+        }
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+def test_compiled_residual_path_branch_runs_and_matches_fallback_oracle() -> None:
+    # Regression: this branch called flatten_hidden_for_patch without importing it.
+    from pipelines_v2.engine.vllm.patching import apply as apply_module
+    from pipelines_v2.engine.vllm.patching.custom_ops import flatten_hidden_for_patch
+
+    assert apply_module.flatten_hidden_for_patch is flatten_hidden_for_patch
+    register_torch_library_residual_path_batch_op()
+    _activation_patch_op("residual_path_batch")
+    hidden = _hidden()
+    batch_specs = _residual_path_batch_specs([2, 3])
+
+    eager_model = _residual_path_model(compiled=False)
+    set_batch_patch_specs(eager_model, batch_specs)
+    expected = apply_layer_output_patching(owner_model=eager_model, layer_idx=0, custom_op=None, output=hidden)
+
+    compiled_model = _residual_path_model(compiled=True)
+    set_batch_patch_specs(compiled_model, batch_specs)
+    patched = apply_layer_output_patching(
+        owner_model=compiled_model,
+        layer_idx=0,
+        custom_op=_ResidualPathCustomOp(),
+        output=hidden,
+    )
+
+    assert not torch.equal(expected, hidden)
+    torch.testing.assert_close(patched, expected, rtol=1e-5, atol=1e-5)
+    # A batched (batch, tokens, hidden) output takes the same branch through the flatten helper.
+    patched_3d = apply_layer_output_patching(
+        owner_model=compiled_model,
+        layer_idx=0,
+        custom_op=_ResidualPathCustomOp(),
+        output=hidden.unsqueeze(0),
+    )
+    torch.testing.assert_close(patched_3d, expected.unsqueeze(0), rtol=1e-5, atol=1e-5)
+
+    harvest_batch_patch_stats(compiled_model, batch_specs)
+    eager_stats = collect_patch_stats(eager_model, req_id="req-path")[0]
+    compiled_stats = collect_patch_stats(compiled_model, req_id="req-path")[0]
+    assert compiled_stats["status"] == "ok"
+    assert compiled_stats["dispatch"] == "compiled_custom_op"
+    assert compiled_stats["delta_norm_raw"] == pytest.approx(eager_stats["delta_norm_raw"], rel=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+def test_compiled_residual_path_branch_rejects_out_of_bounds_query_positions() -> None:
+    register_torch_library_residual_path_batch_op()
+    model = _residual_path_model(compiled=True)
+    set_batch_patch_specs(model, _residual_path_batch_specs([2, 99]))
+
+    with pytest.raises(RuntimeError, match="residual-path invalid query state"):
+        apply_layer_output_patching(
+            owner_model=model,
+            layer_idx=0,
+            custom_op=_ResidualPathCustomOp(),
+            output=_hidden(),
+        )
+
+
+def _direction_model() -> Any:
+    inputs = _subspace_inputs()
+    model = SimpleNamespace(
+        _v2_activation_patch_initialized=True,
+        _v2_activation_patch_device=torch.device("cpu"),
+        _v2_activation_patch_subspace={},
+        _v2_activation_patch_directions={},
+        _v2_activation_patch_centroids={},
+    )
+    register_activation_patch_subspace(
+        model,
+        {
+            0: {
+                "mean": inputs["mean"],
+                "scale": inputs["scale"],
+                "components": inputs["selected_rows"],
+            }
+        },
+    )
+    return model
+
+
+def _add_direction_spec(**extra: Any) -> Any:
+    from pipelines_v2.engine.vllm.patching.base import spec_from_payload
+
+    return spec_from_payload(
+        {"operator": ADD_DIRECTION_OPERATOR, "target_layers": [0], "query_positions": [0], "strength": 1.0, **extra}
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+def test_add_direction_projects_onto_subspace_only_when_request_names_one() -> None:
+    from pipelines_v2.engine.vllm.patching.subspace_family import resolve_subspace_inputs
+
+    inputs = _subspace_inputs()
+    model = _direction_model()
+    weights = torch.tensor([0.5, -2.0], dtype=torch.float32)
+    register_activation_patch_directions(
+        model,
+        {0: {"raw_vector": inputs["direction_raw"].tolist(), "subspace_weights": weights.tolist()}},
+    )
+
+    # AddDirectionPatch(subspace=None): the subspace on the model belongs to another spec.
+    raw_inputs, skip = resolve_subspace_inputs(
+        owner_model=model, spec=_add_direction_spec(), layer_idx=0, hidden_dim=4, device="cpu"
+    )
+    assert skip is None
+    assert raw_inputs["direction_std"] is None
+    torch.testing.assert_close(raw_inputs["direction_raw"], inputs["direction_raw"])
+    patched, _ = apply_subspace_operator(
+        torch.zeros((1, 4)), query_positions=[0], operator=ADD_DIRECTION_OPERATOR, strength=1.0,
+        **{key: raw_inputs[key] for key in ("mean", "scale", "safe_scale", "selected_rows", "direction_raw", "direction_std")},
+    )
+    torch.testing.assert_close(patched[0], inputs["direction_raw"])
+
+    # AddDirectionPatch(subspace=...): same rule as ToyEngine's patch.uses_subspace().
+    projected_inputs, skip = resolve_subspace_inputs(
+        owner_model=model,
+        spec=_add_direction_spec(direction_uses_subspace=True),
+        layer_idx=0,
+        hidden_dim=4,
+        device="cpu",
+    )
+    assert skip is None
+    assert projected_inputs["direction_raw"] is None
+    torch.testing.assert_close(projected_inputs["direction_std"], weights @ inputs["selected_rows"])
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+def test_add_direction_subspace_request_without_weights_is_skipped_not_raw() -> None:
+    from pipelines_v2.engine.vllm.patching.subspace_family import resolve_subspace_inputs
+
+    model = _direction_model()
+    register_activation_patch_directions(model, {0: {"raw_vector": _subspace_inputs()["direction_raw"].tolist()}})
+
+    resolved, skip = resolve_subspace_inputs(
+        owner_model=model,
+        spec=_add_direction_spec(direction_uses_subspace=True),
+        layer_idx=0,
+        hidden_dim=4,
+        device="cpu",
+    )
+
+    assert resolved is None
+    assert skip == {
+        "layer": 0,
+        "status": "skipped",
+        "reason": "missing_direction_subspace_weights",
+        "operator": ADD_DIRECTION_OPERATOR,
+    }
+
+
+class _TinyDecoderLayer(torch.nn.Module):
+    def __init__(self, hidden_dim: int) -> None:
+        super().__init__()
+        self.input_layernorm = torch.nn.LayerNorm(hidden_dim)
+
+    def forward(self, hidden: Any) -> Any:
+        return hidden
+
+
+class _TinyDecoder(torch.nn.Module):
+    def __init__(self, hidden_dim: int = 4, layers: int = 2) -> None:
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList([_TinyDecoderLayer(hidden_dim) for _ in range(layers)])
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+def test_reset_activation_patch_sources_removes_state_of_earlier_specs() -> None:
+    from pipelines_v2.engine.vllm.patching.hooks import init_activation_patching
+    from pipelines_v2.engine.vllm.patching.state import (
+        register_activation_patch_centroids,
+        reset_activation_patch_sources,
+    )
+    from pipelines_v2.engine.vllm.patching.subspace_family import resolve_subspace_inputs
+
+    inputs = _subspace_inputs()
+    model = _TinyDecoder()
+    assert reset_activation_patch_sources(model) == {"reset": False}
+    init_activation_patching(model)
+    direction = {1: {"raw_vector": inputs["direction_raw"].tolist(), "subspace_weights": [0.5, -2.0]}}
+
+    # An earlier spec in the same loaded session, for example a ProjectOutPatch on layer 1.
+    register_activation_patch_subspace(
+        model, {1: {"mean": inputs["mean"], "scale": inputs["scale"], "components": inputs["selected_rows"]}}
+    )
+    register_activation_patch_centroids(model, {1: {"centroids": {"a": inputs["donor_mean"].tolist()}}})
+    register_activation_patch_bank(model, {1: {"donor": {"values": _hidden().tolist(), "token_count": 6}}})
+    register_activation_patch_directions(model, direction)
+
+    assert reset_activation_patch_sources(model) == {"reset": True}
+
+    assert model._v2_activation_patch_bank == {}
+    assert model._v2_activation_patch_directions == {}
+    assert model._v2_activation_patch_centroids == {}
+    assert sorted(model._v2_activation_patch_subspace) == [0, 1]
+    placeholder = model._v2_activation_patch_subspace[1]
+    assert tuple(placeholder["components"].shape) == (0, 4)
+    torch.testing.assert_close(placeholder["mean"], torch.zeros((4,)))
+    torch.testing.assert_close(placeholder["scale"], torch.ones((4,)))
+    torch.testing.assert_close(placeholder["safe_scale"], torch.ones((4,)))
+
+    # A later project_out with no registered subspace is a reported skip, not a write with stale components.
+    from pipelines_v2.engine.vllm.patching.base import spec_from_payload
+
+    project_out = spec_from_payload({"operator": PROJECT_OUT_OPERATOR, "target_layers": [1], "query_positions": [0]})
+    resolved, skip = resolve_subspace_inputs(owner_model=model, spec=project_out, layer_idx=1, hidden_dim=4, device="cpu")
+    assert resolved is None
+    assert skip["reason"] == "no_selected_components"
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+def test_static_project_out_stats_report_token_coefficients_left_by_span_mean_edit() -> None:
+    hidden = _hidden()
+    inputs = _subspace_inputs()
+    selected_rows = inputs["selected_rows"][:1]
+    kwargs = {
+        "query_positions": [1, 2, 3, 4],
+        "operator": PROJECT_OUT_OPERATOR,
+        "mean": inputs["mean"],
+        "scale": inputs["scale"],
+        "safe_scale": inputs["safe_scale"],
+        "selected_rows": selected_rows,
+        "strength": 1.0,
+    }
+    token_coeff_before = ((hidden[1:5] - inputs["mean"]) / inputs["safe_scale"]) @ selected_rows.T
+
+    patched, stats = apply_subspace_operator(hidden, rowwise=False, **kwargs)
+    token_coeff_after = ((patched[1:5] - inputs["mean"]) / inputs["safe_scale"]) @ selected_rows.T
+
+    # The static edit removes the span-mean coefficient and leaves each token's deviation from it.
+    torch.testing.assert_close(
+        token_coeff_after, token_coeff_before - token_coeff_before.mean(dim=0), rtol=1e-5, atol=1e-6
+    )
+    assert stats["selected_coeff_scope"] == "span_mean"
+    assert stats["selected_coeff_after"] == pytest.approx([0.0], abs=1e-6)
+    assert stats["selected_token_coeff_max_abs_before"] == pytest.approx([token_coeff_before.abs().max().item()])
+    assert stats["selected_token_coeff_max_abs_after"] == pytest.approx([token_coeff_after.abs().max().item()])
+    assert stats["selected_token_coeff_max_abs_after"][0] > 0.5
+
+    _, rowwise_stats = apply_subspace_operator(hidden, rowwise=True, **kwargs)
+    assert rowwise_stats["selected_coeff_after"] == pytest.approx([0.0], abs=1e-6)
+    assert rowwise_stats["selected_token_coeff_max_abs_after"] == pytest.approx([0.0], abs=1e-6)
+
+
+@pytest.mark.unit
+@pytest.mark.vllm
+@pytest.mark.interp
+@pytest.mark.parametrize("compiled", [True, False])
+def test_compiled_subspace_load_records_skip_reason_for_inactive_slot(compiled: bool) -> None:
+    inputs = _subspace_inputs()
+    model = SimpleNamespace(
+        _v2_activation_patch_initialized=True,
+        _v2_activation_patch_device=torch.device("cpu"),
+        _v2_activation_patch_bank={},
+        _v2_activation_patch_subspace={
+            0: {
+                "mean": inputs["mean"],
+                "scale": inputs["scale"],
+                "safe_scale": inputs["safe_scale"],
+                "components": inputs["selected_rows"],
+                "named_components": {},
+            }
+        },
+        _v2_activation_patch_directions={},
+        _v2_activation_patch_centroids={},
+        _v2_activation_patch_batch_runtime_state={},
+        _v2_activation_patch_batch_tensor_stats={},
+        _v2_activation_patch_stats_by_req={},
+        _v2_activation_patch_force_custom_op_presence=False,
+        _v2_activation_patch_compiled_operator_hint="subspace",
+    )
+    # Allocate the per-layer buffers as init_activation_patching does, then select the path.
+    _ensure_batch_runtime_state_buffers(
+        model, layer_idx=0, max_tokens=8, max_rows=8, hidden_dim=4, device=torch.device("cpu")
+    )
+    _ensure_batch_tensor_stats_buffers(model, layer_idx=0, coeff_dim=8, device=torch.device("cpu"))
+    model._v2_activation_patch_force_custom_op_presence = compiled
+    batch_specs = [
+        {
+            "req_id": "req-skip",
+            "patch_spec": {
+                "operator": PROJECT_OUT_OPERATOR,
+                "target_layers": [0],
+                "query_positions": [1, 2],
+                # Component 5 does not exist in a two-component subspace.
+                "component_indices_by_layer": {"0": [5]},
+            },
+        }
+    ]
+
+    set_batch_patch_specs(model, batch_specs)
+    harvest_batch_patch_stats(model, batch_specs)
+    stats = collect_patch_stats(model, req_id="req-skip")
+
+    if compiled:
+        # The compiled op leaves no stats for an inactive slot; the reason must survive.
+        assert stats[0]["status"] == "skipped"
+        assert stats[0]["reason"] == "no_selected_components"
+    else:
+        # The eager layer hook records the same reason when the layer runs.
+        from pipelines_v2.engine.vllm.patching.apply import patch_hidden_states_for_layer
+
+        assert stats == {}
+        _, eager_stats = patch_hidden_states_for_layer(
+            _hidden(), owner_model=model, layer_idx=0, batch_spec=batch_specs[0]
+        )
+        assert eager_stats["reason"] == "no_selected_components"

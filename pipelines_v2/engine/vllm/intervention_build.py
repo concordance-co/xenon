@@ -284,6 +284,8 @@ def unpaired_request_payload(
         payload["match_projected_norm"] = bool(spec.patch.match_projected_norm)
     if hasattr(spec.patch, "centroid_name"):
         payload["centroid_name"] = str(spec.patch.centroid_name)
+    if isinstance(spec.patch, AddDirectionPatch):
+        payload["direction_uses_subspace"] = bool(spec.patch.uses_subspace())
     return payload
 
 

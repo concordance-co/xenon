@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from pipelines_v2.core.types import SpecValidationError
 from pipelines_v2.data.datasets import Example
 from pipelines_v2.operations.interventions import (
     AddDirectionPatch,
@@ -32,6 +33,7 @@ from .activation_patch_core import (
     register_activation_patch_centroids,
     register_activation_patch_directions,
     register_activation_patch_subspace,
+    reset_activation_patch_sources,
 )
 from .capture import _apply_to_model, _build_reasoning_parser, _prompt_token_ids
 from .intervention_build import (
@@ -46,6 +48,7 @@ from .intervention_build import (
 )
 from .intervention_output import (
     iter_batches,
+    mark_unapplied_patch,
     missing_patch_stats,
     normalize_generation_output,
     stats_for_request,
@@ -75,6 +78,7 @@ class VLLMInterventionRuntime:
 
 
 def run_vllm_intervention(*, engine: "VLLMEngine", spec: PatchedGenerationSpec) -> "EngineInterventionResult":
+    _require_writable_site(engine, spec)  # fail before the model loads
     runtime = build_vllm_intervention_runtime(engine=engine, spec=spec)
     return run_vllm_intervention_with_runtime(runtime=runtime, spec=spec)
 
@@ -127,6 +131,10 @@ def run_vllm_intervention_with_runtime(
 ) -> "EngineInterventionResult":
     """Run one patch spec against an already-loaded vLLM intervention runtime."""
 
+    _require_writable_site(runtime.engine, spec)
+    # A loaded model keeps the sources of the specs that ran before this one.
+    # Start from a clean state so the result does not depend on step order.
+    _apply_to_model(runtime.llm, reset_activation_patch_sources)
     if spec.patch.requires_pairing():
         return _run_paired(
             engine=runtime.engine,
@@ -144,6 +152,13 @@ def run_vllm_intervention_with_runtime(
         reasoning_parser_instance=runtime.reasoning_parser_instance,
         batch_size=runtime.batch_size,
     )
+
+
+def _require_writable_site(engine: "VLLMEngine", spec: PatchedGenerationSpec) -> None:
+    """Reject a write site that the vLLM write path would silently treat as resid_post."""
+    error = engine.patch_write_site_error(spec)
+    if error:
+        raise SpecValidationError(error)
 
 
 def vllm_intervention_session_key(
@@ -363,7 +378,7 @@ def _run_paired(
             else:
                 row["read_tokens"] = list(row_plan["donor_positions"])
                 row["target_read_tokens"] = list(row_plan.get("target_read_positions") or ())
-            rows.append(row)
+            rows.append(mark_unapplied_patch(row, spec=spec))
 
     usable_rows = [row for row in rows if str(row.get("status") or "ok") == "ok"]
     return EngineInterventionResult(
@@ -527,17 +542,16 @@ def _run_unpaired(
                     target_positions=row_plan["target_positions"],
                     extra={"example_key": target.key},
                 )
-            rows.append(
-                {
-                    "example_key": target.key,
-                    "example": target.to_dict(),
-                    "status": "ok",
-                    "skip_reason": "",
-                    **patched,
-                    "patch_stats": patch_stats,
-                    "target_tokens": list(row_plan["target_positions"]),
-                }
-            )
+            row = {
+                "example_key": target.key,
+                "example": target.to_dict(),
+                "status": "ok",
+                "skip_reason": "",
+                **patched,
+                "patch_stats": patch_stats,
+                "target_tokens": list(row_plan["target_positions"]),
+            }
+            rows.append(mark_unapplied_patch(row, spec=spec))
 
     usable_rows = [row for row in rows if str(row.get("status") or "ok") == "ok"]
     return EngineInterventionResult(

@@ -496,6 +496,9 @@ class ToyEngine:
                     if selected:
                         components = components[list(selected)]
                     weights = np.asarray(layer_payload.get("subspace_weights", ()), dtype=np.float32)
+                    if not weights.size:
+                        # Same as VLLMEngine: never fall back to the raw vector.
+                        return patch_stats, f"direction has no subspace weights for write layer {int(write_layer)}"
                     if selected and weights.size:
                         weights = weights[list(selected)]
                     if components.ndim == 1:

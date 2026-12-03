@@ -52,6 +52,43 @@ def register_activation_patch_bank(model: Any, bank_payload: dict[int, dict[str,
     }
 
 
+def placeholder_subspace(model: Any, *, device: Any) -> dict[int, dict[str, Any]]:
+    """Return the identity subspace state: zero mean, unit scale and no components."""
+    placeholders: dict[int, dict[str, Any]] = {}
+    for layer_idx, layer in find_decoder_layers(model).items():
+        hidden_dim = infer_layer_hidden_dim(layer)
+        placeholders[int(layer_idx)] = {
+            "mean": torch.zeros((hidden_dim,), device=device, dtype=torch.float32),
+            "scale": torch.ones((hidden_dim,), device=device, dtype=torch.float32),
+            "safe_scale": torch.ones((hidden_dim,), device=device, dtype=torch.float32),
+            "components": torch.empty((0, hidden_dim), device=device, dtype=torch.float32),
+            "named_components": {},
+        }
+    return placeholders
+
+
+def reset_activation_patch_sources(model: Any) -> dict[str, Any]:
+    """Drop the bank, subspace, direction and centroid state of an earlier spec.
+
+    Registration merges layers into the loaded model. Call this function at the
+    start of each intervention run so that a result does not depend on the
+    specs that ran before it in the same session.
+    """
+    model = unwrap_model(model)
+    if not getattr(model, "_v2_activation_patch_initialized", False):
+        return {"reset": False}
+    device = (
+        getattr(model, "_v2_activation_patch_device", None)
+        or infer_model_device(model)
+        or torch.device("cpu")
+    )
+    model._v2_activation_patch_bank = {}
+    model._v2_activation_patch_subspace = placeholder_subspace(model, device=device)
+    model._v2_activation_patch_directions = {}
+    model._v2_activation_patch_centroids = {}
+    return {"reset": True}
+
+
 def register_activation_patch_subspace(model: Any, subspace_payload: dict[int, dict[str, Any]]) -> dict[str, Any]:
     model = unwrap_model(model)
     if not getattr(model, "_v2_activation_patch_initialized", False):
@@ -631,6 +668,9 @@ def _record_patch_stats(owner_model: Any, *, req_id: str, layer_idx: int, stats:
                 "selected_proj_norm_before",
                 "selected_coeff_before",
                 "selected_coeff_after",
+                "selected_coeff_scope",
+                "selected_token_coeff_max_abs_before",
+                "selected_token_coeff_max_abs_after",
                 "selected_component_count",
             ):
                 if field not in aggregated:
@@ -1053,7 +1093,7 @@ def _load_batch_runtime_state(model: Any, batch_specs: list[dict[str, Any]]) -> 
                 layer_payload = subspace.get(int(source_layer)) if isinstance(subspace, dict) else None
                 if not isinstance(layer_payload, dict):
                     continue
-                subspace_inputs, _ = resolve_subspace_inputs(
+                subspace_inputs, skip_stats = resolve_subspace_inputs(
                     owner_model=model,
                     spec=spec,
                     layer_idx=int(layer_idx),
@@ -1061,6 +1101,17 @@ def _load_batch_runtime_state(model: Any, batch_specs: list[dict[str, Any]]) -> 
                     device=layer_payload["mean"].device,
                 )
                 if subspace_inputs is None:
+                    # The slot stays inactive, so the compiled op writes no stats.
+                    # Keep the reason; the row must not read as a patched result.
+                    # The eager path records the same reason when the layer runs.
+                    compiled = bool(getattr(model, "_v2_activation_patch_force_custom_op_presence", False))
+                    if compiled and skip_stats is not None:
+                        _record_patch_stats(
+                            model,
+                            req_id=str(batch_spec.get("req_id") or ""),
+                            layer_idx=int(layer_idx),
+                            stats=skip_stats,
+                        )
                     continue
                 row_count = max(
                     int(subspace_inputs["selected_rows"].shape[0]),
@@ -1144,6 +1195,7 @@ __all__ = [
     "register_activation_patch_centroids",
     "register_activation_patch_directions",
     "register_activation_patch_subspace",
+    "reset_activation_patch_sources",
     "set_batch_patch_specs",
     "_record_patch_stats",
 ]

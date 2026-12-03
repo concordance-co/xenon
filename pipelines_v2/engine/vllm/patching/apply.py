@@ -33,6 +33,7 @@ from .base import (
     spec_from_payload,
 )
 from .custom_ops import (
+    flatten_hidden_for_patch,
     noop_custom_op,
     register_torch_library_interchange_batch_op,
     register_torch_library_residual_path_batch_op,

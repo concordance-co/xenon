@@ -113,7 +113,10 @@ def resolve_subspace_inputs(
             }
         direction_raw = direction_payload.get("raw_vector")
         direction_weights = direction_payload.get("subspace_weights")
-        if direction_weights is not None and isinstance(layer_payload, dict):
+        # Same rule as ToyEngine: project onto the subspace only when the patch
+        # recipe names one. State left by an earlier spec must not change the write.
+        uses_subspace = bool(getattr(spec, "direction_uses_subspace", False))
+        if uses_subspace and direction_weights is not None and isinstance(layer_payload, dict):
             weights = direction_weights.to(torch.float32)
             selected = list(spec.selected_components_for(int(layer_idx)))
             components = layer_payload["components"]
@@ -126,6 +129,16 @@ def resolve_subspace_inputs(
                 components = components.unsqueeze(0)
             if weights.numel() and components.numel():
                 direction_std = (weights @ components).to(torch.float32)
+        if uses_subspace:
+            # Do not fall back to the raw vector: that is a different intervention.
+            direction_raw = None
+        if uses_subspace and direction_std is None:
+            return None, {
+                "layer": int(layer_idx),
+                "status": "skipped",
+                "reason": "missing_direction_subspace_weights",
+                "operator": spec.operator,
+            }
         if direction_std is None and direction_raw is None:
             return None, {
                 "layer": int(layer_idx),
@@ -264,6 +277,9 @@ def summarize_harvested_subspace_stats(
                 "selected_component_count": int(len(coeff_before)),
                 "selected_coeff_before": [float(v) for v in coeff_before],
                 "selected_coeff_after": [float(v) for v in coeff_after],
+                # The compiled op reports span-mean coefficients only. It has
+                # no buffer for the token coefficients that the eager path reports.
+                "selected_coeff_scope": "span_mean",
             }
         )
         return stats
@@ -281,6 +297,7 @@ def summarize_harvested_subspace_stats(
         stats["selected_component_count"] = int(len(coeff_before))
         stats["selected_coeff_before"] = [float(v) for v in coeff_before]
         stats["selected_coeff_after"] = [float(v) for v in coeff_after]
+        stats["selected_coeff_scope"] = "span_mean"
         stats["selected_proj_norm_before"] = float(scalars[6]) if len(scalars) > 6 else 0.0
 
     return stats

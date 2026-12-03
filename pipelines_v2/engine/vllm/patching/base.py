@@ -92,6 +92,9 @@ class RequestPatchSpec:
     strength: float = 1.0
     random_seed: int = 0
     match_projected_norm: bool = True
+    # True when the patch recipe names a subspace (``patch.uses_subspace()``).
+    # add_direction then writes the subspace-projected direction, else the raw vector.
+    direction_uses_subspace: bool = False
 
     def __post_init__(self) -> None:
         self.operator = str(self.operator or "interchange")
@@ -130,6 +133,7 @@ class RequestPatchSpec:
         self.strength = float(self.strength)
         self.random_seed = int(self.random_seed)
         self.match_projected_norm = bool(self.match_projected_norm)
+        self.direction_uses_subspace = bool(self.direction_uses_subspace)
 
     def is_interchange(self) -> bool:
         return self.operator == "interchange"
@@ -217,6 +221,7 @@ def spec_from_payload(payload: dict[str, Any]) -> RequestPatchSpec:
         strength=float(payload.get("strength", 1.0)),
         random_seed=int(payload.get("random_seed", 0)),
         match_projected_norm=bool(payload.get("match_projected_norm", True)),
+        direction_uses_subspace=bool(payload.get("direction_uses_subspace", False)),
     )
 
 

@@ -255,7 +255,27 @@ class VLLMEngine:
                     "VLLMEngine currently requires enable_prefix_caching=False for PatchedGenerationSpec; "
                     "prefix caching can skip prompt execution and bypass prompt-side patch writes."
                 )
+            write_site_error = self.patch_write_site_error(spec)
+            if write_site_error:
+                errors.append(write_site_error)
         return tuple(errors)
+
+    def patch_write_site_error(self, spec: PatchedGenerationSpec) -> str | None:
+        """Return an error when the patch names a write site that vLLM cannot write.
+
+        The vLLM write path hooks the decoder block output. It writes
+        ``resid_post`` of each write layer and does not read ``write_site.site``.
+        """
+        site = str(getattr(getattr(spec.patch, "write_site", None), "site", "") or "")
+        if site == "resid_post":
+            return None
+        return (
+            f"VLLMEngine writes only the decoder block output: write_site.site must be 'resid_post', got {site!r}. "
+            "The engine does not remap sites. resid_pre of block L equals resid_post of block L-1: "
+            "use ResidualInterventionSite(site='resid_post', layers=(L-1,)). The patch sources are then "
+            "read at layer L-1 unless source_layer_map names another layer. "
+            "resid_pre of block 0 is not writable."
+        )
 
     def capture(self, spec: CaptureSpec) -> EngineCaptureResult:
         from .capture import run_vllm_capture

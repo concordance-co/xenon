@@ -88,28 +88,13 @@ def run_vllm_capture(
             "MoE routing capture currently requires enable_prefix_caching=False in the current vLLM implementation"
         )
 
+    # Share the session path's engine kwargs (dtype, revision and model_seed
+    # included) so a single-step run loads what semantic_identity() records.
+    # Imported here because session imports this module.
+    from .session import _base_llm_kwargs
+
     model_path = engine.resolved_model_path()
-    llm_kwargs: dict[str, Any] = {
-        "model": model_path,
-        "enforce_eager": bool(engine.enforce_eager),
-        "max_num_seqs": int(engine.max_num_seqs or 1),
-        "enable_chunked_prefill": bool(engine.enable_chunked_prefill),
-        "enable_prefix_caching": bool(engine.enable_prefix_caching),
-        "tensor_parallel_size": int(engine.tensor_parallel_size or 1),
-        "pipeline_parallel_size": int(engine.pipeline_parallel_size or 1),
-        "gpu_memory_utilization": float(engine.gpu_memory_utilization or 0.90),
-    }
-    if engine.distributed_executor_backend:
-        llm_kwargs["distributed_executor_backend"] = str(engine.distributed_executor_backend)
-    if model_path != engine.canonical_model_name():
-        llm_kwargs["served_model_name"] = engine.canonical_model_name()
-    if engine.max_model_len:
-        llm_kwargs["max_model_len"] = int(engine.max_model_len)
-    if engine.max_num_batched_tokens is not None:
-        llm_kwargs["max_num_batched_tokens"] = int(engine.max_num_batched_tokens)
-    if engine.async_scheduling:
-        llm_kwargs["async_scheduling"] = True
-    llm_kwargs.update(engine.extra_llm_kwargs())
+    llm_kwargs: dict[str, Any] = _base_llm_kwargs(engine)
     reasoning_parser = (engine.reasoning_parser or "").strip()
     if spec.generation.capture_reasoning and not reasoning_parser and "qwen3" in str(engine.model_id).lower():
         reasoning_parser = "qwen3"
