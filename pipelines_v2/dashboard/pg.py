@@ -194,6 +194,34 @@ class DashboardPg:
             }
         )
 
+    def load_workflow_run_header(self, run_id: str) -> dict[str, Any] | None:
+        """Load the scalar columns of one run. Never reads `workflow_payload`.
+
+        Used to refresh the status of a run whose stripped payload is
+        already cached.
+        """
+        sql = """
+            SELECT
+                run_id, workflow_name, workflow_hash, workflow_spec_hash,
+                status, started_at, parent_run_id, finished_at, error
+            FROM pipelines_v2_workflow_runs
+            WHERE run_id = %s
+        """
+        row = self._fetchone(sql, (run_id,))
+        if row is None:
+            return None
+        return {
+            "run_id": row[0],
+            "workflow_name": row[1],
+            "workflow_hash": row[2],
+            "workflow_spec_hash": row[3],
+            "status": row[4],
+            "started_at": _iso(row[5]),
+            "parent_run_id": row[6],
+            "finished_at": _iso(row[7]),
+            "error": row[8],
+        }
+
     def load_workflow_run(self, run_id: str):
         from pipelines_v2.workflow.records import WorkflowRunRecord
 
@@ -423,7 +451,16 @@ class DashboardPg:
                         '$.steps[*] ? (@.spec.kind == "report")'
                     ),
                     FALSE
-                ) AS has_report
+                ) AS has_report,
+                COALESCE(
+                    jsonb_array_length(
+                        CASE
+                            WHEN jsonb_typeof(workflow_payload->'steps') = 'array'
+                            THEN workflow_payload->'steps'
+                        END
+                    ),
+                    0
+                ) AS step_total
             FROM recent_runs
             ORDER BY started_at DESC, run_id DESC
         """
@@ -441,8 +478,49 @@ class DashboardPg:
                     "finished_at": _iso(row[7]),
                     "error": row[8],
                     "has_report": bool(row[9]),
+                    # Number of steps the workflow declares.
+                    "step_total": int(row[10] or 0),
                 }
             )
+        return out
+
+    def list_workflow_run_ids(
+        self,
+        *,
+        workflow_name: str | None = None,
+        workflow_hash: str | None = None,
+        status: str | None = None,
+    ) -> list[str]:
+        """Return the id of every run that matches the filters (no limit)."""
+        predicates, params = self._run_filter_clauses(
+            workflow_name=workflow_name, workflow_hash=workflow_hash, status=status
+        )
+        where = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+        rows = self._fetchall(
+            f"SELECT run_id FROM pipelines_v2_workflow_runs {where}",
+            tuple(params),
+        )
+        return [str(row[0]) for row in rows]
+
+    def step_last_activity(self, run_ids: Iterable[str]) -> dict[str, str]:
+        """Return `{run_id: newest step timestamp}` for the requested runs.
+
+        The newest of `started_at` and `finished_at` across the step records
+        of each run. Runs without a timestamp are absent from the result.
+        """
+        ids = [str(rid) for rid in run_ids]
+        if not ids:
+            return {}
+        sql = """
+            SELECT run_id, MAX(GREATEST(started_at, finished_at))
+            FROM pipelines_v2_workflow_steps
+            WHERE run_id = ANY(%s)
+            GROUP BY run_id
+        """
+        out: dict[str, str] = {}
+        for run_id, newest in self._fetchall(sql, (ids,)):
+            if newest is not None:
+                out[str(run_id)] = str(_iso(newest))
         return out
 
     @staticmethod

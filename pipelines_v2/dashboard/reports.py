@@ -15,8 +15,10 @@ the report's own output directory.
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Lock
 from typing import Any, Mapping
 
+from pipelines_v2.core.config import load_workspace_config
 from pipelines_v2.dashboard.json import read_json_object_optional
 from pipelines_v2.dashboard.models import (
     ReportDetail,
@@ -36,12 +38,60 @@ class ReportUnavailable(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
+REPORT_INDEX_FILENAME = "report.json"
+
+_WORKSPACE_ROOTS: dict[str, Path] = {}
+_WORKSPACE_ROOTS_LOCK = Lock()
+
+
+def _workspace_root() -> Path | None:
+    """Return the workspace root for the current working directory."""
+    try:
+        cwd = str(Path.cwd())
+    except OSError:
+        return None
+    with _WORKSPACE_ROOTS_LOCK:
+        cached = _WORKSPACE_ROOTS.get(cwd)
+    if cached is not None:
+        return cached
+    try:
+        root = Path(load_workspace_config().workspace_root)
+    except Exception:
+        return None
+    with _WORKSPACE_ROOTS_LOCK:
+        _WORKSPACE_ROOTS[cwd] = root
+    return root
+
+
+def resolve_recorded_path(value: Any) -> list[Path]:
+    """Return the locations a path recorded in a manifest can refer to.
+
+    An absolute path is used as recorded. Report manifests usually record a
+    path relative to the workspace root of the run, so a relative path is
+    resolved against the workspace root first and the working directory
+    second.
+    """
+    path = Path(str(value)).expanduser()
+    if path.is_absolute():
+        return [path.resolve()]
+    candidates: list[Path] = []
+    workspace_root = _workspace_root()
+    if workspace_root is not None:
+        candidates.append((workspace_root / path).resolve())
+    cwd_candidate = path.resolve()
+    if cwd_candidate not in candidates:
+        candidates.append(cwd_candidate)
+    return candidates
+
+
 def resolve_report_root(manifest: ArtifactManifest) -> Path:
-    """Return the on-disk root directory for a report artifact.
+    """Return the on-disk root directory of a report the dashboard can show.
 
     Uses `manifest.metadata.published_report.output_dir`, which the local
-    report runner sets when materializing a report. Remote-only report
-    artifacts (no local output) are not browsable by v1 of the dashboard.
+    report runner sets when materializing a report. The directory must
+    contain `report.json`: a directory without it (deleted outputs, an empty
+    shell) is not a report. Remote-only report artifacts (no local output)
+    are not browsable.
     """
     if manifest.artifact_kind != "report":
         raise ReportUnavailable(
@@ -58,10 +108,27 @@ def resolve_report_root(manifest: ArtifactManifest) -> Path:
         raise ReportUnavailable(
             f"artifact {manifest.artifact_id} published_report has no output_dir"
         )
-    root = Path(str(output_dir)).resolve()
-    if not root.is_dir():
-        raise ReportUnavailable(f"report output_dir does not exist: {root}")
-    return root
+    candidates = resolve_recorded_path(output_dir)
+    existing = [root for root in candidates if root.is_dir()]
+    for root in existing:
+        if (root / REPORT_INDEX_FILENAME).is_file():
+            return root
+    if existing:
+        raise ReportUnavailable(
+            f"report output_dir has no {REPORT_INDEX_FILENAME}: {existing[0]}"
+        )
+    raise ReportUnavailable(f"report output_dir does not exist: {candidates[0]}")
+
+
+def report_is_local(manifest: ArtifactManifest | None) -> bool:
+    """True when the dashboard can show this report now."""
+    if manifest is None:
+        return False
+    try:
+        resolve_report_root(manifest)
+    except ReportUnavailable:
+        return False
+    return True
 
 
 def build_report_detail(manifest: ArtifactManifest) -> ReportDetail:

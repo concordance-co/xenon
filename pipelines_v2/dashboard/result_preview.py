@@ -16,7 +16,7 @@ from typing import Any, Mapping
 from pipelines_v2.dashboard.json import read_json_object_optional
 from pipelines_v2.dashboard.models import ResultPreview
 from pipelines_v2.storage.artifacts import ArtifactManifest
-from pipelines_v2.dashboard.reports import ReportUnavailable, resolve_report_root
+from pipelines_v2.dashboard.reports import ReportUnavailable, resolve_recorded_path, resolve_report_root
 
 
 RESULT_PREVIEW_MAX_BYTES = 1_500_000
@@ -61,15 +61,56 @@ def report_copied_result_path(
     results_dir = published.get("results_dir")
     if not results_dir:
         return None
-    root = Path(str(results_dir))
-    if not root.is_dir():
-        return None
     # Report runner copies each input step's result under a slug matching the
     # step_name. We try both `<step_name>_results.json` and `<step_name>.json`.
-    for candidate in (root / f"{step_name}_results.json", root / f"{step_name}.json"):
-        if candidate.is_file():
-            return candidate
+    for root in resolve_recorded_path(results_dir):
+        if not root.is_dir():
+            continue
+        for candidate in (root / f"{step_name}_results.json", root / f"{step_name}.json"):
+            if candidate.is_file():
+                return candidate
     return None
+
+
+def result_ref_kind(manifest: ArtifactManifest | None) -> str:
+    """Classify the result storage ref of an artifact.
+
+    Returns `local` (a local file that exists), `missing` (a local file that
+    does not exist), `remote` (a store this machine cannot read), or `none`
+    (no artifact, or no result ref).
+    """
+    if manifest is None:
+        return "none"
+    refs = manifest.storage_refs if isinstance(manifest.storage_refs, Mapping) else {}
+    ref = refs.get("result")
+    if not isinstance(ref, Mapping) or not ref:
+        return "none"
+    if ref.get("store") not in {"local_path", "local"}:
+        return "remote"
+    path_str = ref.get("path")
+    if path_str and Path(str(path_str)).is_file():
+        return "local"
+    return "missing"
+
+
+def result_location(
+    *,
+    artifact_manifest: ArtifactManifest | None,
+    report_manifest: ArtifactManifest | None,
+    step_name: str,
+) -> str:
+    """Return where the result of a step is: local | remote | missing | none.
+
+    `local` means `read_result_payload` returns `available: true` for the
+    same arguments: the artifact's own result file is readable, or a local
+    report holds a copy of it.
+    """
+    kind = result_ref_kind(artifact_manifest)
+    if kind == "local":
+        return "local"
+    if report_copied_result_path(report_manifest=report_manifest, step_name=step_name) is not None:
+        return "local"
+    return kind
 
 
 def read_result_payload(
@@ -85,8 +126,13 @@ def read_result_payload(
             step_name=step_name,
         )
     if path is None:
+        kind = result_ref_kind(artifact_manifest)
         if artifact_manifest is None:
             reason = "step has no recorded artifact"
+        elif kind == "missing":
+            reason = "the result file recorded for this artifact no longer exists on this machine"
+        elif kind == "none":
+            reason = "this artifact records no result payload"
         else:
             reason = (
                 "result payload isn't available locally; this artifact stores "

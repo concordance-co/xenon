@@ -9,6 +9,7 @@ ordering used during workflow execution.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,8 @@ from pipelines_v2.storage.postgres import PostgresCatalog
 from pipelines_v2.data.sources import PostgresSource
 from pipelines_v2.dashboard.caching import CachedCatalog
 from pipelines_v2.dashboard.pg import DashboardPg, build_pg, resolve_pg_conninfo
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,9 @@ class DashboardCatalog:
     local_root: Path
     postgres_env: str | None
     pg: DashboardPg | None = None
+    # Problems found while the catalog was built (for example: the named
+    # Postgres env var is unset). The API repeats them in list responses.
+    warnings: tuple[str, ...] = ()
 
     def identity(self) -> dict[str, Any]:
         payload = {
@@ -51,6 +57,8 @@ class DashboardCatalog:
         }
         if self.pg is not None:
             payload["pg"] = self.pg.stats()
+        if self.warnings:
+            payload["warnings"] = list(self.warnings)
         return payload
 
     def close(self) -> None:
@@ -80,11 +88,22 @@ def build_catalog(
         if local_root is not None
         else config.dashboard_local_catalog_root() or pipelines_v2_catalog_root()
     )
+    warnings: list[str] = []
     resolved_catalog_env = catalog_postgres_env
     if resolved_catalog_env is None:
         configured = config.dashboard_catalog_postgres_env()
         if configured and os.environ.get(configured):
             resolved_catalog_env = configured
+    elif not os.environ.get(resolved_catalog_env):
+        # An explicitly named variable that is unset must not break every
+        # request. Serve the local catalog and say so once.
+        message = (
+            f"Postgres catalog env var {resolved_catalog_env!r} is not set; "
+            "serving the local catalog only."
+        )
+        logger.warning(message)
+        warnings.append(message)
+        resolved_catalog_env = None
 
     root = resolved_local_root.resolve()
     local = FileCatalog(root=root)
@@ -99,6 +118,13 @@ def build_catalog(
         postgres_catalog=postgres_catalog,
     )
     pg = build_pg(conninfo)
+    if resolved_catalog_env and pg is None:
+        message = (
+            f"Postgres catalog {resolved_catalog_env!r} is configured but its connection pool "
+            "could not be opened; runs recorded only in Postgres are not listed."
+        )
+        logger.warning(message)
+        warnings.append(message)
     cached = CachedCatalog(
         composite,
         pg=pg,
@@ -115,4 +141,5 @@ def build_catalog(
         local_root=root,
         postgres_env=resolved_catalog_env,
         pg=pg,
+        warnings=tuple(warnings),
     )
