@@ -20,13 +20,20 @@ from pipelines_v2.api import (
     TokenPooling,
     TokenSelector,
 )
+from pipelines_v2.api import PatchComparisonSpec, TransferProbeSpec
 from pipelines_v2.core.types import SpecValidationError
+from pipelines_v2.operations.execution.common import collapse_matrix_by_group
 from pipelines_v2.operations.execution.derive import run_label_fields, run_label_map, run_pair_delta
+from pipelines_v2.operations.execution.interventions import run_patch_comparison
 from pipelines_v2.operations.execution.projections import run_projection
 from pipelines_v2.operations.execution.readouts import (
+    _make_activation_logreg,
+    class_direction_similarity,
+    extract_class_directions,
     run_persisted_probe_import,
     run_persisted_probe_inference,
     run_probe,
+    run_transfer_probe,
 )
 from pipelines_v2.operations.execution.representation import run_direction
 from tests.pipelines_v2.factories import feature_ref_from_payload, residual_feature_payload
@@ -389,3 +396,209 @@ def test_projection_scores_section_slices_against_known_coordinate_without_toy_e
     label_values = result.labels["projection__x_axis__layer_0__mean"]["values"]
     assert label_values["conv_a"] == pytest.approx(1.0)
     assert label_values["conv_b"] == pytest.approx(-1.5)
+
+
+@pytest.mark.unit
+@pytest.mark.interp
+def test_direction_group_mean_excludes_members_that_match_neither_predicate() -> None:
+    dataset = Dataset.from_examples(
+        [
+            Example(key="p1", prompt="unused", labels={"side": "positive"}, cases={"pair": "g1"}),
+            # Same group as p1, in neither predicate. It must not move the positive group vector.
+            Example(key="other", prompt="unused", labels={"side": "neutral"}, cases={"pair": "g1"}),
+            Example(key="n1", prompt="unused", labels={"side": "negative"}, cases={"pair": "g2"}),
+            Example(key="n2", prompt="unused", labels={"side": "negative"}, cases={"pair": "g2"}),
+            # A group with no labeled member gives no row.
+            Example(key="unused", prompt="unused", labels={"side": "neutral"}, cases={"pair": "g3"}),
+        ]
+    )
+    feature = feature_ref_from_payload(
+        residual_feature_payload(
+            rows={
+                "p1": [[1.0, 0.0]],
+                "other": [[100.0, 100.0]],
+                "n1": [[0.0, 1.0]],
+                "n2": [[0.0, 3.0]],
+                "unused": [[-50.0, 50.0]],
+            }
+        )
+    )
+
+    direction = run_direction(
+        DirectionSpec(
+            feature=feature,
+            positive=dataset.labels("side").equals("positive"),
+            negative=dataset.labels("side").equals("negative"),
+            group_by=dataset.cases("pair"),
+            tokens=TokenSelector.full_sequence(),
+            pooling=TokenPooling.mean(),
+        )
+    )
+
+    # g1 has only a positive side and g2 only a negative side: each gives one row for its side.
+    assert direction.payload["layers"]["0"]["raw_vector"] == pytest.approx([1.0, -2.0])
+
+
+@pytest.mark.unit
+def test_collapse_matrix_by_group_rows_and_mixed_group_error() -> None:
+    X = np.array([[1.0, 0.0], [100.0, 100.0], [0.0, 1.0], [7.0, 7.0]], dtype=np.float32)
+    keys = ["p1", "other", "n1", "lonely"]
+    groups = np.array(["g1", "g1", "g2", "g3"], dtype=object)
+
+    collapsed, row_keys = collapse_matrix_by_group(X, keys, groups, positive_keys={"p1"}, negative_keys={"n1"})
+
+    assert row_keys == ["positive::g1", "negative::g2"]
+    np.testing.assert_allclose(collapsed, [[1.0, 0.0], [0.0, 1.0]])
+
+    with pytest.raises(SpecValidationError, match="mixes positive and negative"):
+        collapse_matrix_by_group(X, keys, groups, positive_keys={"p1"}, negative_keys={"other"})
+
+
+def _class_cohort(seed: int, axes: tuple[int, ...], *, rows_per_class: int = 60) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    y = np.repeat(np.arange(len(axes)), rows_per_class)
+    means = np.zeros((len(axes), 12))
+    for label, axis in enumerate(axes):
+        means[label, axis] = 3.0
+    return (means[y] + rng.normal(size=(len(y), 12))).astype(np.float32), y
+
+
+def _fit_class_directions(X: np.ndarray, y: np.ndarray) -> dict[int, np.ndarray]:
+    return extract_class_directions(_make_activation_logreg(C=1.0, seed=42).fit(X, y))
+
+
+@pytest.mark.unit
+@pytest.mark.interp
+def test_multiclass_direction_similarity_compares_matched_class_directions() -> None:
+    # Three cohorts with the same class structure. coef.mean(axis=0) of a multinomial
+    # probe is about zero, so its cosine was noise (-0.01, 0.04 and 0.94 on these seeds).
+    same = [_fit_class_directions(*_class_cohort(seed, (0, 1, 2))) for seed in (1, 2, 3)]
+    assert class_direction_similarity(same[0], same[1]) > 0.7
+    assert class_direction_similarity(same[0], same[2]) > 0.7
+    assert class_direction_similarity(same[1], same[2]) > 0.7
+
+    # The same classes read from unrelated dimensions point elsewhere.
+    unrelated = _fit_class_directions(*_class_cohort(4, (6, 7, 8)))
+    assert abs(class_direction_similarity(same[0], unrelated)) < 0.4
+
+    # Classes are matched by label. A probe that lacks a class is compared on the shared ones.
+    X, y = _class_cohort(5, (0, 1, 2))
+    two_class = _fit_class_directions(X[y < 2], y[y < 2])
+    assert sorted(two_class) == [0, 1]
+    assert class_direction_similarity(same[0], two_class) > 0.7
+    assert class_direction_similarity(same[0], {0: same[0][0]}) is None
+    assert class_direction_similarity(same[0], None) is None
+
+
+@pytest.mark.unit
+@pytest.mark.interp
+def test_binary_direction_similarity_is_measured_in_input_space() -> None:
+    rng = np.random.default_rng(0)
+    y = np.repeat([0, 1], 300)
+    X = rng.normal(size=(600, 6))
+    X[:, 0] += 2.0 * y
+    X[:, 1] += 2.0 * y
+    X = X.astype(np.float32)
+    rescaled = X.copy()
+    rescaled[:, 1] *= 10.0
+
+    base = _fit_class_directions(X, y)
+    stretched = _fit_class_directions(rescaled, y)
+
+    # Each probe is the same in its own StandardScaler space (old value: about 1.0).
+    # In residual space the second probe reads dimension 1 ten times more weakly:
+    # cos((1, 1), (1, 0.1)) = 0.774.
+    assert class_direction_similarity(base, base) == pytest.approx(1.0)
+    assert class_direction_similarity(base, stretched) == pytest.approx(0.774, abs=0.06)
+    flipped = {0: base[1], 1: base[0]}
+    assert class_direction_similarity(base, flipped) == pytest.approx(-1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.interp
+def test_transfer_probe_reports_multiclass_direction_similarity_per_cohort_pair() -> None:
+    examples: list[Example] = []
+    rows: dict[str, list[list[float]]] = {}
+    for cohort, seed, axes in (("a", 1, (0, 1, 2)), ("b", 2, (0, 1, 2)), ("c", 3, (6, 7, 8))):
+        X, y = _class_cohort(seed, axes)
+        for index, (vector, label) in enumerate(zip(X, y)):
+            key = f"{cohort}_{index}"
+            examples.append(
+                Example(key=key, prompt="unused", labels={"cls": f"class_{label}", "cohort": cohort}, cases={"case": key})
+            )
+            rows[key] = [vector.tolist()]
+    dataset = Dataset.from_examples(examples)
+
+    result = run_transfer_probe(
+        TransferProbeSpec(
+            feature=feature_ref_from_payload(residual_feature_payload(rows=rows)),
+            labels=dataset.labels("cls"),
+            group_by=dataset.cases("case"),
+            cohort_by=dataset.labels("cohort"),
+            cohort_values=("a", "b", "c"),
+            metrics=("balanced_accuracy",),
+            compare_within_baseline=False,
+        )
+    )
+
+    # Same field name and shape as before: {"<left>_vs_<right>": float | None}.
+    similarity = result.payload["layers"][0]["direction_similarity"]
+    assert sorted(similarity) == ["a_vs_b", "a_vs_c", "b_vs_c"]
+    assert similarity["a_vs_b"] > 0.7
+    assert abs(similarity["a_vs_c"]) < 0.4
+    assert abs(similarity["b_vs_c"]) < 0.4
+
+
+class _RowsArtifact:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self._rows = rows
+
+    def result(self) -> dict[str, object]:
+        return {"rows": list(self._rows)}
+
+
+class _RecordingEvaluator:
+    local_python_sources: tuple[str, ...] = ()
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    def build(self, payload: dict[str, object]) -> dict[str, object]:
+        self.seen.append(str(payload["example"]["key"]))  # type: ignore[index]
+        return {"metrics": {"changed": payload["baseline"]["generated_text"] != payload["variants"]["main"]["generated_text"]}}  # type: ignore[index]
+
+
+@pytest.mark.unit
+def test_patch_comparison_does_not_score_a_skipped_variant_row() -> None:
+    evaluator = _RecordingEvaluator()
+    baseline = _RowsArtifact(
+        [
+            {"example_key": "a", "example": {"key": "a"}, "generated_text": "x"},
+            {"example_key": "b", "example": {"key": "b"}, "generated_text": "x"},
+        ]
+    )
+    variant = _RowsArtifact(
+        [
+            {"example_key": "a", "example": {"key": "a"}, "status": "ok", "generated_text": "y"},
+            # An engine row whose patch was not applied. It must not count as "no effect".
+            {
+                "example_key": "b",
+                "example": {"key": "b"},
+                "status": "skipped",
+                "skip_reason": "patch was not applied at every write layer: layer 4: skipped (no_selected_components)",
+            },
+        ]
+    )
+
+    result = run_patch_comparison(
+        PatchComparisonSpec(baseline=baseline, variants={"main": variant}, row_evaluator=evaluator)
+    )
+
+    rows = {row["example_key"]: row for row in result.payload["rows"]}
+    assert evaluator.seen == ["a"]
+    assert rows["a"]["status"] == "ok"
+    assert rows["b"]["status"] == "skipped"
+    assert rows["b"]["skip_reason"].startswith("arm_not_ok:main:patch was not applied")
+    summary = result.payload["summary"]
+    assert (summary["example_count"], summary["compared_count"], summary["skipped_count"]) == (2, 1, 1)
+    assert summary["metrics"]["changed"]["value"] == pytest.approx(1.0)

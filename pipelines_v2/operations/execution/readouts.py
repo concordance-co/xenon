@@ -1348,7 +1348,7 @@ def _transfer_cross_layer(
                 continue
             pipe = _make_activation_logreg(C=regularization[0], seed=42)
             pipe.fit(bundle["X"], bundle["y"])
-            directions[cohort] = extract_direction(pipe)
+            directions[cohort] = extract_class_directions(pipe)
 
     transfers: dict[str, Any] = {}
     for train_cohort in selected_cohorts:
@@ -1418,7 +1418,7 @@ def _transfer_cross_layer(
             for right in selected_cohorts:
                 if left >= right:
                     continue
-                cosine[f"{left}_vs_{right}"] = cosine_similarity(directions.get(left), directions.get(right))
+                cosine[f"{left}_vs_{right}"] = class_direction_similarity(directions.get(left), directions.get(right))
 
     return {
         "layer": int(layer),
@@ -2171,10 +2171,47 @@ def _make_text_model(*, model: str, C: float, seed: int) -> Any:
     )
 
 
-def extract_direction(model: Any) -> NDArray[np.float32]:
+def extract_class_directions(model: Any) -> dict[int, NDArray[np.float64]]:
+    """Return one probe direction per class in input (residual) space.
+
+    The probe is fit on standardized features. Each coefficient is divided by
+    the scaler scale, so cohorts with different feature scales stay comparable.
+    A binary probe has one coefficient row ``w`` for ``classes_[1]``. It is
+    expanded to the two class directions ``-w/2`` and ``+w/2``.
+    """
     classifier = model.named_steps["logisticregression"]
-    coef = np.asarray(classifier.coef_, dtype=np.float32)
-    return coef[0] if coef.shape[0] == 1 else coef.mean(axis=0)
+    scale = np.asarray(model.named_steps["standardscaler"].scale_, dtype=np.float64)
+    coef = np.asarray(classifier.coef_, dtype=np.float64) / scale
+    if coef.shape[0] == 1:
+        coef = np.stack((-0.5 * coef[0], 0.5 * coef[0]))
+    return {int(label): row for label, row in zip(classifier.classes_, coef, strict=True)}
+
+
+def class_direction_similarity(
+    left: Mapping[int, NDArray[np.float64]] | None,
+    right: Mapping[int, NDArray[np.float64]] | None,
+) -> float | None:
+    """Return the mean cosine of per-class directions over the shared classes.
+
+    Multinomial coefficients are defined only up to a shared offset. The
+    directions are centered across the shared classes before the comparison.
+    The result is ``None`` when fewer than two classes are shared.
+    """
+    if left is None or right is None:
+        return None
+    shared = sorted(set(left) & set(right))
+    if len(shared) < 2:
+        return None
+    left_rows = np.stack([left[label] for label in shared])
+    right_rows = np.stack([right[label] for label in shared])
+    left_rows = left_rows - left_rows.mean(axis=0)
+    right_rows = right_rows - right_rows.mean(axis=0)
+    norms = np.linalg.norm(left_rows, axis=1) * np.linalg.norm(right_rows, axis=1)
+    valid = norms > 0
+    if not valid.any():
+        return None
+    cosines = (left_rows * right_rows).sum(axis=1)[valid] / norms[valid]
+    return round(float(cosines.mean()), 4)
 
 
 def cosine_similarity(left: NDArray[np.float32] | None, right: NDArray[np.float32] | None) -> float | None:

@@ -58,6 +58,22 @@ def run_patch_comparison(spec: PatchComparisonSpec) -> OperationExecutionResult:
             name: mapping[example_key]
             for name, mapping in variant_rows.items()
         }
+        # A skipped arm has no patched generation. Do not score it as "no effect".
+        arm_issues = [
+            f"{name}:{str(row.get('skip_reason') or row.get('status'))}"
+            for name, row in (("baseline", baseline_row), *sorted(aligned_variants.items()))
+            if str(row.get("status") or "ok") != "ok"
+        ]
+        if arm_issues:
+            rows.append(
+                {
+                    "example_key": example_key,
+                    "status": "skipped",
+                    "skip_reason": f"arm_not_ok:{'; '.join(arm_issues)}",
+                    "example": row_example_payload(baseline_row),
+                }
+            )
+            continue
         evaluation = evaluate_patch_comparison_row(
             spec=spec,
             example=row_example_payload(baseline_row),
