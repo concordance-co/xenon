@@ -82,6 +82,7 @@ def test_cli_roundtrip_and_import_light(tmp_path):
 
 
 def test_local_discovery_bounds_actual_deserializations_even_with_filters(tmp_path, monkeypatch):
+    from pipelines_v2.evidence import catalog as catalog_module
     from pipelines_v2.evidence.catalog import local_catalog
     from pipelines_v2.workflow.records import WorkflowRunRecord
     root = tmp_path/'catalog'/'workflow_runs'
@@ -95,17 +96,68 @@ def test_local_discovery_bounds_actual_deserializations_even_with_filters(tmp_pa
         calls.append(value['run_id'])
         return actual(value)
     monkeypatch.setattr(WorkflowRunRecord, 'from_dict', counted)
+    monkeypatch.setattr(catalog_module, 'MAX_SCAN_ENTRIES', 2)
     catalog = local_catalog(root.parent)
-    assert catalog.list_workflow_runs(status='missing', limit=2) == []
+    assert catalog.list_workflow_runs(status='missing') == []
     assert len(calls) == 2 and catalog.scan_files == 2 and catalog.scan_truncated
     assert catalog.scan_bytes <= 16*1024**2
 
 
-def test_local_discovery_oversized_metadata_is_explicitly_truncated(tmp_path):
+def _write_runs(root, payloads):
+    """Write run records and their summaries with FileCatalog; started_at follows the given order."""
+    from pipelines_v2.storage.local import FileCatalog
+    from pipelines_v2.workflow.records import WorkflowRunRecord
+    catalog = FileCatalog(root)
+    for index, (run_id, payload) in enumerate(payloads):
+        catalog.record_workflow_run(WorkflowRunRecord(
+            run_id, 'study', 'hash', 'spec', payload, 'completed', f'2026-01-0{index + 1}T00:00:00+00:00'))
+
+
+def test_local_discovery_skips_oversized_record_without_summary(tmp_path):
     from pipelines_v2.evidence.catalog import local_catalog
-    root = tmp_path/'workflow_runs'
-    root.mkdir()
-    (root/'large.json').write_bytes(b' '*(1024**2+10))
+    _write_runs(tmp_path, [('small_a', {}), ('small_b', {})])
+    (tmp_path/'workflow_runs'/'large.json').write_bytes(b' '*(1024**2+10))
+    for path in (tmp_path/'workflow_run_summaries').iterdir():
+        path.unlink()
+    (tmp_path/'workflow_run_summaries').rmdir()
     result = EvidenceReader(local_catalog(tmp_path)).runs()
-    assert result['runs'] == [] and result['scan_truncated']
-    assert result['scan_bytes'] == 1024**2+1 and result['scan_files'] == 1
+    assert [run['run_id'] for run in result['runs']] == ['small_b', 'small_a']
+    assert result['scan_skipped'] == 1 and not result['scan_truncated']
+    assert result['scan_files'] == 3 and result['scan_bytes'] < 1024**2
+    assert not (tmp_path/'workflow_run_summaries').exists()
+
+
+def test_local_discovery_lists_oversized_runs_from_summaries_newest_first(tmp_path):
+    from pipelines_v2.evidence.catalog import local_catalog
+    steps = {'steps': [{'name': 'report', 'spec': {'kind': 'report'}}]}
+    embedded = {'steps': [{'name': 'capture', 'spec': {'kind': 'capture', 'dataset': 'x'*(1024**2)}}]}
+    # Directory order and start order differ; the oversized record is the newest run.
+    _write_runs(tmp_path, [('run_z', steps), ('run_m', {}), ('run_a', steps), ('run_big', embedded)])
+    assert (tmp_path/'workflow_runs'/'run_big.json').stat().st_size > 1024**2
+    reader = EvidenceReader(local_catalog(tmp_path))
+    result = reader.runs(limit=3)
+    assert [run['run_id'] for run in result['runs']] == ['run_big', 'run_a', 'run_m']
+    assert result['next_offset'] == 3 and not result['scan_truncated']
+    assert result['scan_files'] == 4 and result['scan_skipped'] == 0
+    assert result['scan_payloads_omitted'] == 1 and result['scan_bytes'] < 1024**2
+    assert [run['run_id'] for run in reader.runs(operation='report')['runs']] == ['run_a', 'run_z']
+    assert reader.runs(operation='capture')['runs'] == []
+    assert reader.catalog.list_workflow_runs(limit=1)[0].run_id == 'run_big'
+
+
+def test_local_discovery_scan_byte_cap_omits_payloads_before_it_truncates(tmp_path, monkeypatch):
+    from pipelines_v2.evidence import catalog as catalog_module
+    from pipelines_v2.evidence.catalog import local_catalog
+    steps = {'steps': [{'name': 'report', 'spec': {'kind': 'report'}}]}
+    _write_runs(tmp_path, [(f'run_{index}', steps) for index in range(4)])
+    summaries = sum(path.stat().st_size for path in (tmp_path/'workflow_run_summaries').iterdir())
+    record = (tmp_path/'workflow_runs'/'run_3.json').stat().st_size
+    monkeypatch.setattr(catalog_module, 'MAX_SCAN_BYTES', summaries + record)
+    catalog = local_catalog(tmp_path)
+    runs = catalog.list_workflow_runs()
+    assert [run.run_id for run in runs] == ['run_3', 'run_2', 'run_1', 'run_0']
+    assert [bool(run.workflow_payload) for run in runs] == [True, False, False, False]
+    assert catalog.scan_payloads_omitted == 3 and not catalog.scan_truncated
+    assert catalog.scan_bytes <= summaries + record
+    monkeypatch.setattr(catalog_module, 'MAX_SCAN_BYTES', summaries - 1)
+    assert len(catalog.list_workflow_runs()) == 3 and catalog.scan_truncated

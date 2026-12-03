@@ -75,7 +75,12 @@ class EvidenceReader:
                 'scan_truncated': getattr(self.catalog, 'scan_truncated', len(rows) == 10001),
                 'scan_files': getattr(self.catalog, 'scan_files', None),
                 'scan_bytes': getattr(self.catalog, 'scan_bytes', None),
-                'scan_scope': 'Bounded discovery window; truncation means additional matches may exist outside this page.'}
+                'scan_skipped': getattr(self.catalog, 'scan_skipped', None),
+                'scan_payloads_omitted': getattr(self.catalog, 'scan_payloads_omitted', None),
+                'scan_scope': 'Bounded discovery window; truncation means additional matches may exist outside this page. '
+                              'scan_skipped counts oversized run records that are not listed. '
+                              'scan_payloads_omitted counts listed runs whose oversized workflow payload was not read; '
+                              'the model and operation filters cannot match those runs.'}
 
     def run(self, run_id):
         run = self.catalog.load_workflow_run(run_id)
