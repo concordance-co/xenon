@@ -1,491 +1,214 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import clsx from "clsx";
 import { api } from "@/lib/api";
-import { formatDuration, formatRelative, shortHash } from "@/lib/format";
-import { StatusChip } from "@/components/StatusChip";
-import type { RunSummary } from "@/types/api";
+import { formatDuration, formatRelative, formatSeconds, shortHash, truncate } from "@/lib/format";
+import { statusLabel, statusTone } from "@/lib/status";
+import { StatusMark } from "@/components/StatusChip";
+import { useNow } from "@/lib/useNow";
+import type { RunSummary, StepCounts } from "@/types/api";
 
-const STATUS_OPTIONS = ["", "completed", "running", "failed"] as const;
+type Filter = "all" | "live" | "failed" | "completed";
 
-interface WorkflowGroup {
-  name: string;
-  hash: string;
-  runs: RunSummary[];
-  latestStatus: string;
-  latestStarted: string;
+export const shownStatus = (run: RunSummary) => run.display_status ?? run.status;
+export const isLive = (run: RunSummary) => shownStatus(run) === "running";
+
+const SEGMENTS: Array<{ key: keyof StepCounts; className: string }> = [
+  { key: "completed", className: "bg-ink-50" },
+  { key: "reused", className: "bg-ink-400" },
+  { key: "running", className: "bg-live" },
+  { key: "failed", className: "bg-status-fail" },
+];
+
+/** Step progress as one thin bar. The unfilled part is work not done. */
+export function StepBar({ counts, className }: { counts: StepCounts; className?: string }) {
+  const total = Math.max(counts.total, 1);
+  return (
+    <span className={clsx("flex h-[5px] overflow-hidden rounded-[1px] bg-ink-800", className)} aria-hidden>
+      {SEGMENTS.map((segment) =>
+        counts[segment.key] ? <span key={segment.key} className={segment.className} style={{ width: `${((counts[segment.key] as number) / total) * 100}%` }} /> : null,
+      )}
+    </span>
+  );
+}
+
+function dayLabel(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Undated";
+  const today = new Date();
+  const days = Math.round((new Date(today.toDateString()).getTime() - new Date(date.toDateString()).getTime()) / 86_400_000);
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return date.toLocaleDateString(undefined, { month: "long", day: "numeric", year: date.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+}
+
+const clock = (iso: string) => {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+};
+
+/** What the running step of a live run is doing, from its latest progress event. */
+function useCurrentWork(runId: string): string | null {
+  const live = useQuery({ queryKey: ["run-live", runId], queryFn: () => api.getRunLive(runId), refetchInterval: 4000, retry: false }).data;
+  const step = live?.steps.find((s) => (s.display_status ?? s.status) === "running");
+  if (!step) return null;
+  const m = step.metrics ?? {};
+  const total = typeof m.total === "number" ? m.total : typeof m.total_examples === "number" ? m.total_examples : null;
+  const current = typeof m.current === "number" ? m.current : typeof m.completed_examples === "number" ? m.completed_examples : null;
+  const stage = step.stage && step.stage !== "heartbeat" ? step.stage.replace(/_/g, " ") : null;
+  return [step.step_name, stage, total && current !== null ? `${current}/${total}` : null].filter(Boolean).join(" · ");
+}
+
+function LiveRow({ run, now }: { run: RunSummary; now: number }) {
+  const done = run.step_counts.completed + run.step_counts.reused;
+  const work = useCurrentWork(run.run_id);
+  return (
+    <Link to={`/runs/${run.run_id}`} className="group grid grid-cols-[minmax(0,1fr)_14rem_6rem] items-center gap-6 py-3.5 border-t border-ink-800 first:border-t-0">
+      <span className="flex items-baseline gap-3 min-w-0">
+        <span className="w-2 h-2 rounded-full bg-live animate-breathe shrink-0 translate-y-[-1px]" />
+        <span className="min-w-0">
+          <span className="block font-serif text-[1.35rem] leading-tight text-ink-50 truncate group-hover:underline decoration-ink-600 underline-offset-4">{run.workflow_name ?? "untitled workflow"}</span>
+          {work ? <span className="block mt-0.5 text-[0.76rem] text-ink-400 truncate">{work}</span> : null}
+        </span>
+      </span>
+      <span>
+        <StepBar counts={run.step_counts} />
+        <span className="mt-1 block text-[0.72rem] text-ink-400 num">
+          {done} of {run.step_counts.total} steps{run.step_counts.failed ? ` · ${run.step_counts.failed} failed` : ""}
+        </span>
+      </span>
+      <span className="text-right num text-[0.8rem] text-ink-200">{formatSeconds(Math.max(0, now - Date.parse(run.started_at)) / 1000)}</span>
+    </Link>
+  );
+}
+
+function LedgerRow({ run }: { run: RunSummary }) {
+  const status = shownStatus(run);
+  const tone = statusTone(status);
+  return (
+    <Link to={`/runs/${run.run_id}`} className="group grid grid-cols-[1rem_minmax(0,1fr)_9rem_4.5rem_3.2rem] items-center gap-4 py-[9px] border-t border-ink-800 hover:bg-ink-900 -mx-3 px-3 rounded-[2px] transition-colors">
+      <StatusMark status={status} />
+      <span className="min-w-0">
+        <span className="flex items-baseline gap-2.5 min-w-0">
+          <span className={clsx("text-[0.92rem] truncate", tone === "wait" ? "text-ink-300" : "text-ink-50")}>{run.workflow_name ?? "untitled workflow"}</span>
+          <span className="num text-[0.68rem] text-ink-500 shrink-0">{shortHash(run.run_id.replace(/^wr_/, ""), 8)}</span>
+          {tone === "stale" ? <span className="text-[0.72rem] text-live shrink-0">stalled, last heard {formatRelative(run.last_activity_at ?? run.started_at)}</span> : null}
+          {tone === "fail" && run.error ? <span className="text-[0.72rem] text-status-fail truncate">{truncate(run.error.split("\n")[0], 90)}</span> : null}
+        </span>
+      </span>
+      <span className="flex items-center gap-2">
+        <StepBar counts={run.step_counts} className="flex-1" />
+        <span className="num text-[0.68rem] text-ink-500 w-6 text-right">{run.step_counts.total}</span>
+      </span>
+      <span className="num text-[0.74rem] text-ink-400 text-right">{run.finished_at ? formatDuration(run.started_at, run.finished_at) : statusLabel(status)}</span>
+      <span className="num text-[0.74rem] text-ink-500 text-right">{clock(run.started_at)}</span>
+    </Link>
+  );
 }
 
 export function RunsIndex() {
-  const [status, setStatus] = useState<string>("");
-  const [workflowFilter, setWorkflowFilter] = useState<string>("");
-  const [limit, setLimit] = useState<number>(100);
-
+  const [filter, setFilter] = useState<Filter>("all");
+  const [search, setSearch] = useState("");
+  const [limit, setLimit] = useState(200);
   const query = useQuery({
-    queryKey: ["runs", status, workflowFilter, limit],
-    queryFn: () =>
-      api.listRuns({
-        status: status || undefined,
-        workflow_name: workflowFilter || undefined,
-        limit,
-      }),
+    queryKey: ["runs", limit],
+    queryFn: () => api.listRuns({ limit }),
+    // Poll quickly while something is alive, slowly otherwise.
+    refetchInterval: (q) => (q.state.data?.runs.some(isLive) ? 4000 : 20_000),
+    refetchIntervalInBackground: false,
   });
+  const runs = query.data?.runs ?? [];
+  const live = useMemo(() => runs.filter(isLive), [runs]);
+  const now = useNow(live.length ? 1000 : null);
 
-  const groups = useMemo(() => {
-    if (!query.data) return [];
-    return groupByWorkflow(query.data.runs);
-  }, [query.data]);
+  const ledger = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return runs.filter((run) => {
+      const status = shownStatus(run);
+      // Live runs have their own section above the ledger.
+      if (status === "running") return false;
+      if (filter === "failed" && !(status === "failed" || status === "stale")) return false;
+      if (filter === "completed" && status !== "completed") return false;
+      return !needle || (run.workflow_name ?? "").toLowerCase().includes(needle) || run.run_id.toLowerCase().includes(needle);
+    });
+  }, [runs, filter, search]);
 
-  const totalRuns = query.data?.runs.length ?? 0;
-
-  return (
-    <div className="flex flex-col h-full">
-      <header className="px-4 py-3 border-b border-ink-800 flex items-center gap-3 bg-ink-900/60">
-        <div className="flex items-baseline gap-3">
-          <h1 className="mono text-[0.8rem] font-semibold uppercase tracking-[0.2em] text-ink-50">
-            Workflow Runs
-          </h1>
-        </div>
-        {totalRuns > 0 ? (
-          <span className="text-[0.625rem] font-mono text-ink-500">
-            {totalRuns} runs · {groups.length} workflows
-          </span>
-        ) : null}
-        <div className="ml-auto flex items-center gap-2">
-          <FilterSelect label="status" value={status} onChange={setStatus}>
-            {STATUS_OPTIONS.map((s) => (
-              <option key={s} value={s}>
-                {s || "any"}
-              </option>
-            ))}
-          </FilterSelect>
-          <FilterText
-            label="workflow"
-            placeholder="any"
-            value={workflowFilter}
-            onChange={setWorkflowFilter}
-          />
-          <FilterNumber label="limit" value={limit} onChange={setLimit} />
-          <button onClick={() => query.refetch()} className="btn-ghost" type="button">
-            refresh
-          </button>
-        </div>
-      </header>
-      <div className="flex-1 overflow-auto">
-        {query.isLoading ? (
-          <EmptyBlock>Loading runs…</EmptyBlock>
-        ) : query.error ? (
-          <EmptyBlock tone="err">
-            Failed to load runs: {String((query.error as Error).message)}
-          </EmptyBlock>
-        ) : groups.length > 0 ? (
-          <div className="divide-y divide-ink-800">
-            {groups.map((group) => (
-              <WorkflowGroupRow key={group.name + group.hash} group={group} />
-            ))}
-          </div>
-        ) : (
-          <EmptyBlock>No runs match the current filters.</EmptyBlock>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function groupByWorkflow(runs: RunSummary[]): WorkflowGroup[] {
-  const map = new Map<string, WorkflowGroup>();
-  for (const run of runs) {
-    const name = run.workflow_name ?? "(anonymous)";
-    const key = name;
-    let group = map.get(key);
-    if (!group) {
-      group = {
-        name,
-        hash: run.workflow_hash,
-        runs: [],
-        latestStatus: run.status,
-        latestStarted: run.started_at,
-      };
-      map.set(key, group);
+  const days = useMemo(() => {
+    const groups: Array<{ label: string; runs: RunSummary[] }> = [];
+    for (const run of ledger) {
+      const label = dayLabel(run.started_at);
+      const last = groups[groups.length - 1];
+      if (last && last.label === label) last.runs.push(run);
+      else groups.push({ label, runs: [run] });
     }
-    group.runs.push(run);
-  }
-  // Sort groups by latest run's started_at descending.
-  return [...map.values()].sort(
-    (a, b) => b.latestStarted.localeCompare(a.latestStarted),
-  );
-}
+    return groups;
+  }, [ledger]);
 
-function WorkflowGroupRow({ group }: { group: WorkflowGroup }) {
-  const [open, setOpen] = useState(false);
-  const completed = group.runs.filter((r) => r.status === "completed").length;
-  const failed = group.runs.filter((r) => r.status === "failed").length;
-  const running = group.runs.filter((r) => r.status === "running").length;
-  const withReport = group.runs.filter((r) => r.has_report).length;
-
+  const total = query.data?.total ?? runs.length;
   return (
-    <div>
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-ink-850 transition-colors"
-      >
-        <span
-          className={[
-            "text-[0.7rem] transition-transform shrink-0",
-            open ? "rotate-90" : "",
-          ].join(" ")}
-        >
-          ▸
-        </span>
-        <div className="flex-1 min-w-0">
-          <div className="mono text-[0.8rem] font-semibold text-ink-50 truncate">
-            {group.name}
-          </div>
-          <div className="text-[0.6rem] font-mono text-ink-600 tracking-wider mt-0.5">
-            {shortHash(group.hash)}
-          </div>
-        </div>
-        <div className="flex items-center gap-3 text-[0.625rem] font-mono text-ink-400 shrink-0">
-          <span className="tabular-nums">
-            <span className="text-ink-200">{group.runs.length}</span> runs
-          </span>
-          {completed > 0 ? (
-            <span className="text-status-ok tabular-nums">{completed} ✓</span>
-          ) : null}
-          {failed > 0 ? (
-            <span className="text-status-fail tabular-nums">{failed} ✗</span>
-          ) : null}
-          {running > 0 ? (
-            <span className="text-status-run tabular-nums">{running} ⟳</span>
-          ) : null}
-          {withReport > 0 ? (
-            <span className="text-ink-500 tabular-nums">{withReport} reports</span>
-          ) : null}
-          <span className="text-ink-500">{formatRelative(group.latestStarted)}</span>
-        </div>
-      </button>
-      {open ? (
-        <div className="border-t border-ink-800 bg-ink-950/40">
-          <table className="w-full text-xs font-mono border-collapse">
-            <thead className="bg-ink-900 text-ink-500 uppercase tracking-[0.15em]">
-              <tr>
-                <Th>run_id</Th>
-                <Th>status</Th>
-                <Th>started</Th>
-                <Th>duration</Th>
-                <Th>steps</Th>
-                <Th>report</Th>
-                <Th>parent</Th>
-              </tr>
-            </thead>
-            <tbody>
-              {group.runs.map((run) => (
-                <RunRow key={run.run_id} run={run} />
+    <div className="h-full overflow-y-auto">
+      <div className="max-w-[68rem] mx-auto px-8 pt-10 pb-20">
+        <header className="flex items-end gap-6">
+          <h1 className="font-serif text-[2.6rem] leading-none tracking-[-0.02em] text-ink-50">Runs</h1>
+          <span className="pb-1 text-[0.8rem] text-ink-500 num">{query.isLoading ? "" : `${total} recorded`}</span>
+          <div className="ml-auto flex items-center gap-3 pb-0.5">
+            <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Find a workflow or run id" className="input w-56" aria-label="Find a workflow or run id" />
+            <div className="seg" role="group" aria-label="Filter runs">
+              {(["all", "live", "failed", "completed"] as Filter[]).map((f) => (
+                <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)} className="capitalize">
+                  {f}
+                </button>
               ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-    </div>
-  );
-}
+            </div>
+          </div>
+        </header>
 
-function RunRow({ run }: { run: RunSummary }) {
-  return (
-    <tr className="border-b border-ink-800/60 hover:bg-ink-850/60 transition-colors">
-      <Td>
-        <Link
-          to={`/runs/${run.run_id}`}
-          className="text-ink-200 hover:text-accent"
-        >
-          {run.run_id}
-        </Link>
-      </Td>
-      <Td>
-        <StatusChip status={run.status} />
-        {run.error ? (
-          <div
-            className="text-[0.625rem] text-status-fail mt-1 truncate max-w-[16rem]"
-            title={run.error}
-          >
-            {run.error}
+        {query.data?.warnings?.length ? <p className="mt-4 text-[0.8rem] text-live">{query.data.warnings.join(" ")}</p> : null}
+        {query.error ? <p className="mt-8 text-sm text-status-fail">Could not read the catalog: {(query.error as Error).message}</p> : null}
+
+        <section className="mt-9" aria-label="Running now">
+          <h2 className="label mb-1">Now</h2>
+          {live.length ? (
+            <div className="border-y border-ink-800">
+              {live.map((run) => (
+                <LiveRow key={run.run_id} run={run} now={now} />
+              ))}
+            </div>
+          ) : (
+            <p className="py-3 border-y border-ink-800 text-[0.9rem] text-ink-500">{query.isLoading ? "Reading the catalog…" : "Nothing is running."}</p>
+          )}
+        </section>
+
+        {(filter === "live" ? [] : days).map((day) => (
+          <section key={day.label} className="mt-9 animate-rise">
+            <h2 className="label mb-1 flex items-baseline gap-2">
+              {day.label}
+              <span className="num text-ink-600 normal-case tracking-normal">{day.runs.length}</span>
+            </h2>
+            <div className="border-b border-ink-800">
+              {day.runs.map((run) => (
+                <LedgerRow key={run.run_id} run={run} />
+              ))}
+            </div>
+          </section>
+        ))}
+
+        {!query.isLoading && !ledger.length && runs.length && filter !== "live" ? <p className="mt-10 text-[0.9rem] text-ink-500">No run matches this filter.</p> : null}
+        {!query.isLoading && !runs.length && !query.error ? (
+          <div className="mt-10 max-w-md text-[0.9rem] leading-relaxed text-ink-400">
+            <p className="font-serif text-xl text-ink-50 mb-1.5">No runs yet</p>
+            <p>
+              Start one with <span className="num text-ink-200">python -m pipelines_v2.cli workflow run --file workflow.py</span>. It appears here as soon as its first step starts.
+            </p>
           </div>
         ) : null}
-      </Td>
-      <Td>{formatRelative(run.started_at)}</Td>
-      <Td>{formatDuration(run.started_at, run.finished_at)}</Td>
-      <Td>
-        <StepCountsBar
-          total={run.step_counts.total}
-          completed={run.step_counts.completed}
-          failed={run.step_counts.failed}
-          running={run.step_counts.running}
-          reused={run.step_counts.reused}
-          pending={run.step_counts.pending}
-        />
-      </Td>
-      <Td>
-        {run.has_report ? (
-          <ReportStatusCell run={run} />
-        ) : (
-          <span className="text-ink-700">—</span>
-        )}
-      </Td>
-      <Td>
-        {run.parent_run_id ? (
-          <Link
-            to={`/runs/${run.parent_run_id}`}
-            className="text-ink-500 hover:text-ink-100"
-          >
-            {run.parent_run_id.slice(0, 14)}
-          </Link>
-        ) : (
-          <span className="text-ink-700">—</span>
-        )}
-      </Td>
-    </tr>
-  );
-}
-
-/**
- * Checks whether the report is locally available for a run. Shows:
- * ✓ (green)         — report stored locally, click to view
- * ↓ generate button — has report step but not local; click fires generateReport
- * spinner           — generation in progress
- */
-/**
- * Report status cell — uses `report_local` from the RunSummary which was
- * batch-computed in the /api/runs response. Zero additional requests.
- */
-function ReportStatusCell({ run }: { run: RunSummary }) {
-  const queryClient = useQueryClient();
-  const canGenerate = run.status === "completed";
-
-  const genMut = useMutation({
-    mutationFn: () => api.generateReport(run.run_id, {}),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
-      queryClient.invalidateQueries({ queryKey: ["run", run.run_id] });
-    },
-  });
-
-  if (run.report_local === true) {
-    return (
-      <Link
-        to={`/runs/${run.run_id}`}
-        className="text-status-ok hover:text-status-ok text-[0.8rem]"
-        title="report available locally"
-      >
-        ✓
-      </Link>
-    );
-  }
-
-  if (!canGenerate) {
-    return (
-      <span
-        className="text-ink-600 text-[0.625rem] font-mono"
-        title={`run is ${run.status} — must be completed to generate`}
-      >
-        —
-      </span>
-    );
-  }
-
-  if (genMut.isPending) {
-    return (
-      <span className="text-accent text-[0.625rem] font-mono animate-pulse">
-        generating…
-      </span>
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        genMut.mutate();
-      }}
-      className="text-accent hover:text-accent/80 text-[0.7rem] font-mono uppercase tracking-widest"
-      title="generate local report"
-    >
-      ↓ gen
-    </button>
-  );
-}
-
-function StepCountsBar(props: {
-  total: number;
-  completed: number;
-  failed: number;
-  running: number;
-  reused: number;
-  pending: number;
-}) {
-  const segments: Array<{ key: string; count: number; color: string }> = [
-    { key: "completed", count: props.completed, color: "bg-status-ok" },
-    { key: "reused", count: props.reused, color: "bg-status-reuse" },
-    { key: "running", count: props.running, color: "bg-status-run" },
-    { key: "failed", count: props.failed, color: "bg-status-fail" },
-    { key: "pending", count: props.pending, color: "bg-ink-600" },
-  ];
-  const total = Math.max(1, props.total);
-  const done = props.completed + props.reused;
-  const percent = Math.round((done / total) * 100);
-  const tooltip = segments
-    .filter((s) => s.count > 0)
-    .map((s) => `${s.key}:${s.count}`)
-    .join(" · ");
-  return (
-    <div className="flex items-center gap-2" title={tooltip}>
-      <div className="relative h-2 w-32 bg-ink-800 border border-ink-700">
-        <div className="absolute inset-0 flex">
-          {segments.map((s) =>
-            s.count > 0 ? (
-              <div
-                key={s.key}
-                className={s.color}
-                style={{ width: `${(s.count / total) * 100}%` }}
-              />
-            ) : null,
-          )}
-        </div>
-        {[25, 50, 75].map((p) => (
-          <div
-            key={p}
-            className="absolute top-0 bottom-0 w-px bg-ink-950/60"
-            style={{ left: `${p}%` }}
-            aria-hidden
-          />
-        ))}
+        {runs.length >= limit && total > runs.length ? (
+          <button type="button" className="btn mt-8" onClick={() => setLimit(limit + 300)}>
+            Show older runs
+          </button>
+        ) : null}
       </div>
-      <span className="text-[0.625rem] font-mono text-ink-400 tabular-nums">
-        {props.total}
-        <span className="text-ink-600"> / </span>
-        <span
-          className={
-            props.failed > 0
-              ? "text-status-fail"
-              : props.running > 0
-                ? "text-status-run"
-                : "text-ink-300"
-          }
-        >
-          {percent}%
-        </span>
-      </span>
-    </div>
-  );
-}
-
-function Th({ children }: { children: React.ReactNode }) {
-  return (
-    <th className="text-left font-normal px-3 py-2 text-[0.58rem] border-r border-ink-800/60 last:border-r-0">
-      {children}
-    </th>
-  );
-}
-
-function Td({ children }: { children: React.ReactNode }) {
-  return (
-    <td className="px-3 py-1.5 align-top text-ink-200 whitespace-nowrap">
-      {children}
-    </td>
-  );
-}
-
-function FilterSelect({
-  label,
-  value,
-  onChange,
-  children,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <label className="flex items-center gap-1.5">
-      <span className="field-label">{label}</span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="bg-ink-850 border border-ink-700 text-xs font-mono text-ink-100 px-1.5 py-0.5 rounded-sm focus:outline-none focus:border-accent"
-      >
-        {children}
-      </select>
-    </label>
-  );
-}
-
-function FilterText({
-  label,
-  value,
-  placeholder,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  placeholder?: string;
-  onChange: (v: string) => void;
-}) {
-  return (
-    <label className="flex items-center gap-1.5">
-      <span className="field-label">{label}</span>
-      <input
-        type="text"
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-        className="bg-ink-850 border border-ink-700 text-xs font-mono text-ink-100 px-1.5 py-0.5 rounded-sm focus:outline-none focus:border-accent w-48"
-      />
-    </label>
-  );
-}
-
-function FilterNumber({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-}) {
-  return (
-    <label className="flex items-center gap-1.5">
-      <span className="field-label">{label}</span>
-      <input
-        type="number"
-        value={value}
-        min={1}
-        max={1000}
-        onChange={(e) => onChange(Number(e.target.value) || 100)}
-        className="bg-ink-850 border border-ink-700 text-xs font-mono text-ink-100 px-1.5 py-0.5 rounded-sm focus:outline-none focus:border-accent w-16"
-      />
-    </label>
-  );
-}
-
-function EmptyBlock({
-  children,
-  tone = "muted",
-}: {
-  children: React.ReactNode;
-  tone?: "muted" | "err";
-}) {
-  return (
-    <div
-      className={`m-4 border border-dashed p-8 text-xs font-mono text-center ${
-        tone === "err"
-          ? "border-status-fail/50 text-status-fail"
-          : "border-ink-700 text-ink-400"
-      }`}
-    >
-      {children}
     </div>
   );
 }

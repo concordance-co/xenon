@@ -1,76 +1,86 @@
 import type { StepFamily, StepStatus } from "@/types/api";
 
-/** Canonical status -> palette mapping. Values are tailwind color tokens. */
-export function statusColorClass(status: StepStatus): string {
+/**
+ * Status vocabulary. Chrome stays monochrome: finished work is ink, live work
+ * is ochre, failure is crimson, and everything not yet done is faint.
+ */
+export type Tone = "done" | "reused" | "live" | "fail" | "stale" | "wait";
+
+export function statusTone(status: StepStatus | string | null | undefined): Tone {
   switch (status) {
     case "completed":
-      return "text-status-ok";
-    case "failed":
-      return "text-status-fail";
-    case "running":
-      return "text-status-run";
+    case "complete":
+      return "done";
     case "reused":
-      return "text-status-reuse";
-    case "pending":
-    case "blocked":
-      return "text-ink-400";
+      return "reused";
+    case "running":
+      return "live";
+    case "failed":
+    case "error":
+      return "fail";
+    case "stale":
+      return "stale";
     default:
+      return "wait";
+  }
+}
+
+const LABELS: Record<string, string> = {
+  completed: "completed", reused: "reused", running: "running", failed: "failed", stale: "stalled",
+  blocked: "blocked", pending: "waiting", cancelled: "cancelled",
+};
+
+export const statusLabel = (status: string | null | undefined) => (status ? LABELS[status] ?? status : "unknown");
+
+export function statusColorClass(status: StepStatus): string {
+  switch (statusTone(status)) {
+    case "done":
+      return "text-ink-50";
+    case "reused":
       return "text-ink-300";
+    case "live":
+    case "stale":
+      return "text-live";
+    case "fail":
+      return "text-status-fail";
+    default:
+      return "text-ink-500";
   }
 }
 
 export function statusDotClass(status: StepStatus): string {
-  switch (status) {
-    case "completed":
-      return "bg-status-ok";
-    case "failed":
-      return "bg-status-fail";
-    case "running":
-      return "bg-status-run animate-pulse";
+  switch (statusTone(status)) {
+    case "done":
+      return "bg-ink-50";
     case "reused":
-      return "bg-status-reuse";
-    case "blocked":
-      return "bg-status-warn";
+      return "bg-transparent ring-1 ring-inset ring-ink-300";
+    case "live":
+      return "bg-live animate-breathe";
+    case "stale":
+      return "bg-transparent ring-1 ring-inset ring-live";
+    case "fail":
+      return "bg-status-fail";
     default:
-      return "bg-ink-500";
+      return "bg-ink-700";
   }
 }
 
 export function statusBorderClass(status: StepStatus): string {
-  switch (status) {
-    case "completed":
-      return "border-status-ok/40";
-    case "failed":
+  switch (statusTone(status)) {
+    case "fail":
       return "border-status-fail/60";
-    case "running":
-      return "border-status-run/60";
-    case "reused":
-      return "border-status-reuse/50";
+    case "live":
+    case "stale":
+      return "border-live/60";
+    case "done":
+      return "border-ink-600";
     default:
-      return "border-ink-700";
+      return "border-ink-800";
   }
 }
 
-/** Operation family -> color hint used on node labels + inspector chrome. */
-export function familyAccent(family: StepFamily | null | undefined): {
-  label: string;
-  text: string;
-  bar: string;
-} {
-  switch (family) {
-    case "capture":
-      return { label: "capture", text: "text-amber-300", bar: "bg-amber-500/70" };
-    case "derive":
-      return { label: "derive", text: "text-emerald-300", bar: "bg-emerald-500/70" };
-    case "readout":
-      return { label: "readout", text: "text-sky-300", bar: "bg-sky-500/70" };
-    case "representation":
-      return { label: "representation", text: "text-fuchsia-300", bar: "bg-fuchsia-500/70" };
-    case "mechinterp":
-      return { label: "mech interp", text: "text-cyan-300", bar: "bg-cyan-500/70" };
-    case "report":
-      return { label: "report", text: "text-rose-300", bar: "bg-rose-500/70" };
-    default:
-      return { label: family ?? "—", text: "text-ink-300", bar: "bg-ink-500" };
-  }
+/** Operation family label. Families share one neutral style; the name carries the meaning. */
+export function familyAccent(family: StepFamily | null | undefined): { label: string; text: string; bar: string } {
+  const label = family === "mechinterp" ? "mech interp" : family ?? "other";
+  return { label, text: "text-ink-400", bar: "bg-ink-600" };
 }

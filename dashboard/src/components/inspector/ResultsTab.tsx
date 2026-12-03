@@ -33,9 +33,16 @@ export function ResultsTab({ detail, runId }: { detail: StepDetail; runId: strin
           Failed to load result: {(q.error as Error).message}
         </div>
       ) : !data?.available ? (
-        <div className="border border-status-warn/40 bg-status-warn/5 text-status-warn p-2 text-2xs font-mono">
-          result unavailable · {data?.reason ?? "no result recorded"}
-        </div>
+        <p className="text-[0.8rem] leading-relaxed text-ink-400">
+          {detail.result_location === "remote"
+            ? "This result is in remote storage. Build the run's report, or publish the artifact, to read it here."
+            : detail.result_location === "missing"
+              ? "The result file was recorded on this machine and is no longer there."
+              : detail.result_location === "none"
+                ? "This step did not record a result."
+                : "The result is not readable here."}
+          {data?.reason ? <span className="block mt-1 text-[0.72rem] text-ink-500 break-words">{data.reason}</span> : null}
+        </p>
       ) : (
         <>
           {data.headline ? (

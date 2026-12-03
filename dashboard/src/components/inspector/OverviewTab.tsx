@@ -223,8 +223,8 @@ function SiteVisual({ site, numLayers }: { site: Site; numLayers: number }) {
           className={[
             "px-1.5 py-0.5 rounded-[2px] border text-[0.58rem] uppercase tracking-widest",
             isMoE
-              ? "border-fuchsia-400/40 text-fuchsia-300"
-              : "border-amber-400/40 text-amber-300",
+              ? "border-ink-600 text-ink-200"
+              : "border-ink-600 text-ink-200",
           ].join(" ")}
         >
           {isMoE ? "moe" : "residual"}
@@ -285,7 +285,7 @@ function LayerStrip({
             className={[
               "rounded-sm min-w-[3px] relative",
               hit
-                ? "bg-amber-400/80 h-full flex items-center justify-center flex-[3]"
+                ? "bg-ink-50 h-full flex items-center justify-center flex-[3]"
                 : "bg-ink-800 h-1/2 flex-1",
             ].join(" ")}
           >
@@ -455,11 +455,11 @@ function LabelsTile({
 }
 
 const BUCKET_PALETTE = [
-  "bg-amber-400/80",
-  "bg-amber-400/50",
-  "bg-amber-400/30",
-  "bg-amber-400/20",
-  "bg-amber-400/10",
+  "bg-ink-50",
+  "bg-ink-300",
+  "bg-ink-500",
+  "bg-ink-600",
+  "bg-ink-700",
 ];
 
 function LabelBar({ dist }: { dist: LabelDistribution }) {

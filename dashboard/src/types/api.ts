@@ -26,6 +26,8 @@ export interface StepCounts {
   running: number;
   reused: number;
   pending: number;
+  blocked?: number;
+  cancelled?: number;
   other: number;
 }
 
@@ -42,10 +44,62 @@ export interface RunSummary {
   step_counts: StepCounts;
   has_report: boolean;
   report_local: boolean | null;
+  /** `stale` when the stored status is `running` but nothing has reported for a while. */
+  display_status?: string;
+  is_stale?: boolean;
+  last_activity_at?: string | null;
 }
 
 export interface RunsResponse {
   runs: RunSummary[];
+  /** Number of runs that match the filters before `limit`. */
+  total?: number;
+  warnings?: string[];
+}
+
+export interface LiveStep {
+  step_name: string;
+  step_index?: number;
+  spec_kind?: string | null;
+  family?: string;
+  status: StepStatus;
+  display_status?: string;
+  started_at: string | null;
+  finished_at: string | null;
+  stage?: string | null;
+  message?: string | null;
+  metrics?: Record<string, unknown> | null;
+  runtime_app_id?: string | null;
+  runtime_kind?: string | null;
+  last_event_at?: string | null;
+}
+
+export interface LiveEvent {
+  created_at: string;
+  step_name: string | null;
+  status: string | null;
+  stage: string | null;
+  message: string | null;
+}
+
+export interface RunLive {
+  run_id: string;
+  status: string;
+  display_status: string;
+  is_stale: boolean;
+  last_activity_at: string | null;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+  step_counts: StepCounts;
+  steps: LiveStep[];
+  events: LiveEvent[];
+  workflow_name?: string | null;
+  last_activity_source?: string | null;
+  stale_after_seconds?: number;
+  server_time?: string;
+  /** False when the run has no progress files; liveness then rests on step records. */
+  progress_available?: boolean;
 }
 
 export interface StepSummary {
@@ -66,6 +120,7 @@ export interface StepSummary {
   step_spec_hash: string | null;
   depends_on: string[];
   resolved_depends_on: string[];
+  display_status?: string;
 }
 
 export interface DagNode {
@@ -90,6 +145,7 @@ export interface DagEdge {
 export interface RunDetail {
   run: RunSummary;
   workflow_payload: Record<string, unknown>;
+  payload_stripped?: { datasets: number; examples: number | null } | null;
   nodes: DagNode[];
   edges: DagEdge[];
   steps: StepSummary[];
@@ -148,6 +204,8 @@ export interface StepDetail {
   has_labels: boolean;
   has_artifact: boolean;
   has_results: boolean;
+  /** Where the step result is: readable here, in remote storage, deleted, or absent. */
+  result_location?: "local" | "remote" | "missing" | "none";
 }
 
 export interface StepDetailListResponse {
@@ -223,6 +281,9 @@ export interface LabelPreview {
     labels: Record<string, unknown>;
   }>;
   resolved_from_step?: string | null;
+  sampled_rows?: number | null;
+  total_rows?: number | null;
+  is_sample?: boolean;
 }
 
 // Phase E — prompt preview
