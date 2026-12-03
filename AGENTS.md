@@ -18,6 +18,7 @@ Then use the reference that fits the task:
 | Write a workflow | [Workflow API](platform/API.md), [spec conventions](platform/SPECS.md) |
 | Inspect data or stored results | [Storage](operations/LOCALITY.md), [discovery](operations/INDEXING.md) |
 | Build or share a report | [Reporting](operations/REPORTING.md) |
+| Watch runs or look inside a model | [Interface](operations/README.md#watch-runs-and-look-inside-models) |
 | Change the platform | [Architecture](platform/ARCH.md), relevant code and tests |
 
 Read further references when the task needs them. Do not load every guide.

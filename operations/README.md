@@ -160,6 +160,61 @@ Publication is explicit. A local run does not upload its outputs automatically.
 Keep the executed config, run IDs, result, and next action with the study.
 Use enough detail to continue work without repeating discovery. A fixed report template is optional.
 
+## Watch runs and look inside models
+
+The interface has two places. **Runs** shows workflow runs from the catalog.
+**Scope** shows a model's structure and runs text through a loaded model.
+
+Build the frontend once, then start the server from the Xenon checkout:
+
+```bash
+(cd dashboard && npm install && npm run build)
+uv sync --extra modal --extra analysis --extra interp --extra dev
+uv run python -m pipelines_v2.dashboard serve
+```
+
+Open `http://127.0.0.1:8765`. Rebuild the frontend after a change in `dashboard/src`.
+The server reads the same catalogs as the CLI. It binds to localhost and has no login.
+The `interp` extra is required only to load a model in Scope.
+
+### Runs
+
+- **Now** lists runs that reported progress recently. The page refreshes without a reload.
+- A run that says `running` but has stopped reporting is shown as **stalled**.
+  The run page gives the `workflow resume` command for it.
+- The run page shows each step on a shared time axis, the current stage, and
+  example counts when the runner reports them. Select a step to inspect its
+  spec, dataset, prompts, labels, results, and artifacts.
+- The **Report** view shows a report whose files are on this machine. It can
+  build a missing report from stored results. It does not repeat model execution.
+
+Results stored only in a Modal volume are not readable in the interface.
+Use [publication](../platform/PUBLICATION.md) or the report step to bring them local.
+
+### Scope
+
+Scope lists every checkpoint with a readable `config.json` in the Hugging Face
+cache and in the directories named by `XENON_MODEL_DIRS`.
+
+- **Without loading**, Scope reads shapes from safetensors headers and draws the
+  model. It can show any checkpoint, including one whose weights are absent.
+  Open a layer and select a matrix to see its weights reduced to a grid.
+- **After `Load`**, type a prompt. `Trace prompt` reads it once. `Generate`
+  continues it. Each MLP neuron is one point on its layer's sheet.
+- Hover a token to move the playhead. Select tokens to rank neurons at them:
+  **Active** (largest activation), **Selective** (fires here and not elsewhere
+  in this text), or **Writes** (largest direct contribution to the predicted token).
+- Pin a neuron to see its activation across the text. Set an edit and press
+  `steer` to compare a steered generation with the baseline.
+- **Lens** shows the logit lens. **Attention** shows the heads of one layer.
+- Press space to play the tokens through the model. Use the arrow keys to step.
+  `Stage` (or `f`) hides the panels for watching or presenting.
+
+One model is in memory at a time. Live loading supports GPT-2 blocks and dense
+Llama-style blocks (Qwen2, Qwen3, Llama, Mistral). Mixture-of-experts models are
+view-only. See [native sites](../platform/NATIVE_SITES.md#live-session-and-model-atlas)
+for the recorded quantities and their limits.
+
 ## Use a workflow from another repo
 
 Set the Xenon root explicitly. This selects its `xenon.toml` and source mount base.
