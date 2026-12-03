@@ -142,7 +142,7 @@ def test_deferred_image_records_and_postgres_projection(tmp_path, monkeypatch):
         def __enter__(self): return self
         def __exit__(self, *args): pass
         def execute(self, query, params): queries.append(query); return self
-        def fetchall(self): return records
+        def fetchall(self): return [] if ' IS NULL ' in queries[-1] else records
     fake = types.ModuleType('psycopg'); fake.connect = lambda *a, **k: Connection()
     rows = types.ModuleType('psycopg.rows'); rows.dict_row = object()
     monkeypatch.setitem(sys.modules, 'psycopg', fake)

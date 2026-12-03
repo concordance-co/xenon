@@ -7,6 +7,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from safetensors.numpy import load_file, save_file
 
@@ -29,6 +30,21 @@ def _workflow_payload_summary(payload: Any) -> tuple[int, bool]:
             has_report = True
             break
     return len(steps), has_report
+
+
+def _step_file_stem(step_name: str) -> str:
+    """Return the one file name component that stores records for a step name.
+
+    A name that `WorkflowStep` accepts maps to itself. Every other character,
+    which includes path separators, is percent-encoded. A leading dot is encoded
+    too. No step name can address a path outside its run directory.
+    """
+    if not step_name:
+        raise ValueError("Workflow step record requires a step name")
+    stem = quote(step_name, safe="")
+    if stem.startswith("."):
+        stem = "%2E" + stem[1:]
+    return stem
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +257,7 @@ class FileCatalog:
         return rows
 
     def record_workflow_step(self, record: WorkflowStepRecord) -> None:
-        path = self._workflow_steps_root(record.run_id) / f"{record.step_name}.json"
+        path = self._workflow_steps_root(record.run_id) / f"{_step_file_stem(record.step_name)}.json"
         previous: WorkflowStepRecord | None = None
         if path.exists():
             with path.open("r", encoding="utf-8") as f:

@@ -1222,7 +1222,7 @@ def test_postgres_source_query_mode_wraps_sql_and_applies_limit(monkeypatch: pyt
     assert dataset.labels("class").values == {"ex_a": "positive"}
     assert executed == [
         (
-            'SELECT "example_id", "prompt", "class" FROM (SELECT example_id, prompt, class FROM public.capture_examples WHERE active = true) AS src LIMIT %s',
+            'SELECT "example_id", "prompt", "class" FROM (SELECT example_id, prompt, class FROM public.capture_examples WHERE active = true) AS src ORDER BY src."example_id" LIMIT %s',
             [5],
         )
     ]
@@ -1279,6 +1279,7 @@ def test_postgres_source_query_mode_pushes_prompt_hash_shard(monkeypatch: pytest
     sql, params = executed[0]
     assert 'FROM (SELECT example_id, prompt, prompt_hash, class FROM public.capture_examples WHERE active = true) AS src WHERE MOD(' in sql
     assert 'src."prompt_hash"' in sql
+    assert sql.endswith(' ORDER BY src."example_id" LIMIT %s')
     assert params == [4, 2, 5]
 
 
@@ -1316,9 +1317,11 @@ def test_postgres_source_iter_dataset_batches_streams_with_shard_predicate(
         def execute(self, sql: str, params: list[object] | None = None) -> FakeResult:
             executed.append((" ".join(sql.split()), params))
             assert params is not None
-            batch_size = int(params[-2])
-            offset = int(params[-1])
-            return FakeResult(records[offset : offset + batch_size])
+            if " IS NULL " in sql:
+                return FakeResult([])
+            after_key = params[2] if len(params) == 4 else None
+            page = [row for row in records if after_key is None or str(row["example_id"]) > str(after_key)]
+            return FakeResult(page[: int(params[-1])])
 
     fake_psycopg = types.ModuleType("psycopg")
     fake_psycopg.connect = lambda url, row_factory=None: FakeConnection(row_factory=row_factory)
@@ -1340,16 +1343,22 @@ def test_postgres_source_iter_dataset_batches_streams_with_shard_predicate(
     )
 
     assert [batch.example_keys() for batch in batches] == [["ex_0", "ex_1"], ["ex_2"]]
-    sql, params = executed[0]
-    assert sql.startswith("SELECT * FROM (SELECT")
+    assert len(executed) == 3
+    assert executed[0] == (
+        "SELECT 1 FROM (SELECT example_id, prompt, prompt_hash, class FROM public.capture_examples) AS src "
+        'WHERE src."example_id" IS NULL LIMIT 1',
+        [],
+    )
+    sql, params = executed[1]
+    assert sql.startswith('SELECT "example_id", "prompt", "prompt_hash", "class" FROM (SELECT')
     assert " AS src WHERE MOD(" in sql
     assert 'src."prompt_hash"' in sql
-    assert (
-        'AS pipelines_v2_dataset_page ORDER BY pipelines_v2_dataset_page."prompt_hash", '
-        'pipelines_v2_dataset_page."example_id" LIMIT %s OFFSET %s'
-    ) in sql
-    assert params == [4, 1, 2, 0]
-    assert executed[1][1] == [4, 1, 2, 2]
+    assert sql.endswith(' = %s ORDER BY src."example_id" LIMIT %s')
+    assert "OFFSET" not in sql
+    # Each page asks for one extra row and resumes after the last key of the page before.
+    assert params == [4, 1, 3]
+    assert executed[2][0].endswith(' = %s AND src."example_id" > %s ORDER BY src."example_id" LIMIT %s')
+    assert executed[2][1] == [4, 1, "ex_1", 3]
 
 
 def test_capture_spec_exposes_runtime_secret_requirements() -> None:
@@ -2882,13 +2891,22 @@ def test_modal_volume_store_retries_transient_volume_get_failures(
         ]
     )
     sleeps: list[float] = []
-    monkeypatch.setattr(modal_store_module.subprocess, "run", lambda *args, **kwargs: next(results))
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        result = next(results)
+        if result.returncode == 0:
+            Path(command[-1]).write_text("{}", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(modal_store_module.subprocess, "run", fake_run)
     monkeypatch.setattr(modal_store_module.time, "sleep", sleeps.append)
 
     destination = tmp_path / "result.json"
     store._run_modal_volume_get("artifacts/capture_123/result.json", destination)
 
     assert sleeps == [1.0]
+    assert destination.read_text(encoding="utf-8") == "{}"
+    assert [path.name for path in tmp_path.iterdir()] == ["result.json"]
 
 
 def test_modal_volume_store_does_not_retry_permanent_volume_get_failures(
@@ -4266,7 +4284,7 @@ def test_modal_volume_store_reads_cached_safetensors_without_large_transfer_over
             "name": "xenon-data",
             "path": "/data/artifacts/capture_123/features/feature_tensors.safetensors",
             "format": "safetensors",
-            "bytes": 4096,
+            "bytes": cached_tensor.stat().st_size,
         }
     )
 
@@ -4298,7 +4316,7 @@ def test_modal_volume_store_reads_localized_artifact_safetensors_without_redownl
             "name": "xenon-data",
             "path": "/data/artifacts/capture_123/features/feature_tensors.safetensors",
             "format": "safetensors",
-            "bytes": 4096,
+            "bytes": cached_tensor.stat().st_size,
         }
     )
 
@@ -4364,6 +4382,7 @@ def test_capture_artifact_localize_uses_existing_cache_without_large_transfer_ov
     )
     cached_artifact = tmp_path / "modal_cache" / "capture_123"
     cached_artifact.mkdir(parents=True, exist_ok=True)
+    (cached_artifact / "manifest.json").write_text("{}", encoding="utf-8")
     manifest = {
         "artifact_id": "capture_123",
         "artifact_kind": "capture",

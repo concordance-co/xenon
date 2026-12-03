@@ -5,11 +5,15 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime, time as time_of_day, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, ClassVar
+from uuid import UUID
 
 from pipelines_v2.core.types import RuntimeSecret, stable_hash
 from pipelines_v2.data.images import ImageInput, execution_input_identity
@@ -88,7 +92,7 @@ class Example:
     def from_dict(cls, payload: Mapping[str, Any]) -> "Example":
         return cls(
             key=str(payload["key"]),
-            prompt=_coerce_prompt(payload["prompt"]),
+            prompt=_coerce_prompt(payload["prompt"], parse_chat_json=False),
             prompt_hash=str(payload["prompt_hash"]) if payload.get("prompt_hash") is not None else None,
             labels=dict(payload.get("labels", {})),
             metadata=dict(payload.get("metadata", {})),
@@ -279,8 +283,12 @@ class Dataset:
     def __post_init__(self) -> None:
         if self.source is not None and self.fetch is None:
             raise ValueError("Deferred datasets require fetch parameters")
-        keys = [example.key for example in self.examples]
-        duplicates = {key for key in keys if keys.count(key) > 1}
+        seen: set[str] = set()
+        duplicates: set[str] = set()
+        for example in self.examples:
+            if example.key in seen:
+                duplicates.add(example.key)
+            seen.add(example.key)
         if duplicates:
             raise ValueError(f"Duplicate example keys: {sorted(duplicates)}")
         if self.source is not None:
@@ -331,16 +339,35 @@ class Dataset:
         id: str | None = None,
         name: str | None = None,
     ) -> "Dataset":
-        """Build a dataset by mapping record columns into examples, labels, and cases."""
+        """Build a dataset by mapping record columns into examples, labels, and cases.
+
+        Label, metadata, and case values are made JSON-safe here (see
+        ``json_safe_record_value``). A label or metadata column that no record
+        contains raises ``ValueError``. A column that only some records contain
+        gives ``None`` for the other records and logs a warning.
+        """
+        records = list(records)
+        _check_record_columns(records, label_columns=label_columns, metadata_columns=metadata_columns)
         examples: list[Example] = []
         for record in records:
             if images_column is not None and images_column not in record:
                 raise ValueError(f"Missing image column {images_column!r} for row {record.get(example_key_column)!r}")
             prompt = _coerce_prompt(_format_record_prompt(record, prompt_column, prompt_template))
-            labels = {column: record.get(column) for column in label_columns}
-            metadata = {column: record.get(column) for column in metadata_columns}
+            row_key = record.get(example_key_column)
+            labels = {
+                column: json_safe_record_value(record.get(column), column=column, example_key=row_key)
+                for column in label_columns
+            }
+            metadata = {
+                column: json_safe_record_value(record.get(column), column=column, example_key=row_key)
+                for column in metadata_columns
+            }
             case_names = list(dict.fromkeys([*case_columns, *([case_key_column] if case_key_column else [])]))
-            cases = {column: record.get(column) for column in case_names if record.get(column) is not None}
+            cases = {
+                column: json_safe_record_value(record.get(column), column=column, example_key=row_key)
+                for column in case_names
+                if record.get(column) is not None
+            }
             examples.append(
                 Example(
                     key=str(record[example_key_column]),
@@ -596,16 +623,26 @@ class Dataset:
             return cls.from_parquet(path, **kwargs)
         raise ValueError(f"Unsupported dataset file suffix: {suffix}")
 
-    def select(self, *, limit: int | None = None, keys: Iterable[str] | None = None) -> "Dataset":
-        """Return a narrowed dataset while preserving deferred execution when applicable."""
+    def select(self, *, limit: int | None = None, keys: Iterable[Any] | None = None) -> "Dataset":
+        """Return a narrowed dataset while preserving deferred execution when applicable.
+
+        ``keys`` are compared as strings. A key that matches no example raises
+        ``KeyError``. A deferred dataset checks the keys against an earlier key
+        selection here and against the fetched examples in ``resolve()``.
+        """
+        return self._select(limit=limit, keys=keys, require_all_keys=True)
+
+    def _select(self, *, limit: int | None, keys: Iterable[Any] | None, require_all_keys: bool) -> "Dataset":
         if self.is_deferred:
             selection = dict(self.selection)
             if keys is not None:
                 new_keys = [str(key) for key in keys]
                 existing_keys = selection.get("keys")
                 if existing_keys is not None:
+                    if require_all_keys:
+                        _require_known_keys(new_keys, {str(key) for key in existing_keys})
                     allowed = set(new_keys)
-                    new_keys = [key for key in existing_keys if key in allowed]
+                    new_keys = [key for key in existing_keys if str(key) in allowed]
                 selection["keys"] = new_keys
             if limit is not None:
                 current_limit = selection.get("limit")
@@ -620,7 +657,9 @@ class Dataset:
             )
         selected = self.examples
         if keys is not None:
-            allowed = set(keys)
+            allowed = {str(key) for key in keys}
+            if require_all_keys:
+                _require_known_keys(allowed, {example.key for example in selected})
             selected = tuple(example for example in selected if example.key in allowed)
         if limit is not None:
             selected = selected[:limit]
@@ -758,9 +797,12 @@ class Dataset:
         selection_keys = self.selection.get("keys")
         selection_limit = self.selection.get("limit")
         if selection_keys is not None or selection_limit is not None:
-            dataset = dataset.select(
+            # An execution shard fetches only its part of the rows. The other
+            # selected keys belong to other shards.
+            dataset = dataset._select(
                 keys=selection_keys,
                 limit=int(selection_limit) if selection_limit is not None else None,
+                require_all_keys=(self.fetch or {}).get("execution_shard") is None,
             )
         if self.id is not None or self.name is not None:
             dataset = Dataset.from_examples(
@@ -838,20 +880,117 @@ def _image_inputs(value: Any, row_key: str) -> tuple[ImageInput, ...]:
         raise ValueError(f"Invalid prepared image record for row {row_key!r}: {exc}") from exc
 
 
-def _coerce_prompt(value: Any) -> Prompt:
+def _coerce_prompt(value: Any, *, parse_chat_json: bool = True) -> Prompt:
+    """Return a text prompt or a chat-message list.
+
+    With ``parse_chat_json``, a string becomes a list only when it is JSON for a
+    non-empty list of mappings that each have a ``role``. All other strings stay
+    text. ``Example.from_dict`` disables the parse: ``to_dict`` writes a chat
+    prompt as a list, so a serialized string is always a text prompt.
+    """
     if isinstance(value, str):
-        stripped = value.strip()
-        if stripped.startswith("[") or stripped.startswith("{"):
+        if parse_chat_json and value.lstrip().startswith("["):
             try:
-                parsed = json.loads(stripped)
+                parsed = json.loads(value)
             except json.JSONDecodeError:
                 return value
-            if isinstance(parsed, list):
+            if _is_chat_messages(parsed):
                 return parsed
         return value
     if isinstance(value, list):
         return value
     raise TypeError(f"Unsupported prompt value type: {type(value).__name__}")
+
+
+def _is_chat_messages(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(message, Mapping) and "role" in message for message in value)
+    )
+
+
+def json_safe_record_value(value: Any, *, column: str, example_key: Any) -> Any:
+    """Convert one source record value to a JSON-safe value.
+
+    ``str``, ``int``, ``bool``, ``None``, and finite ``float`` values pass through
+    unchanged, also inside lists, tuples, and mappings. A ``Decimal`` becomes the
+    ``float`` that prints as the same number, or a ``str`` when no ``float`` does.
+    Dates, datetimes, and times become ISO 8601 strings; a datetime with a time
+    zone is converted to UTC first. A ``UUID`` becomes a ``str``. NaN and
+    infinity raise ``ValueError``. Other types pass through.
+    """
+    if value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _non_finite_error(value, column=column, example_key=example_key)
+        return value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise _non_finite_error(value, column=column, example_key=example_key)
+        as_float = float(value)
+        if math.isfinite(as_float) and Decimal(repr(as_float)) == value:
+            return as_float
+        return str(value)
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        # The session time zone must not change the stored value or its hash.
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, (date, time_of_day)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            key: json_safe_record_value(item, column=column, example_key=example_key)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return type(value)(
+            json_safe_record_value(item, column=column, example_key=example_key) for item in value
+        )
+    return value
+
+
+def _non_finite_error(value: Any, *, column: str, example_key: Any) -> ValueError:
+    return ValueError(
+        f"Column {column!r} of example {str(example_key)!r} holds the non-finite value {value!r}. "
+        "Dataset values must be JSON-safe; replace NaN and infinity in the source (for example with NULL)."
+    )
+
+
+def _check_record_columns(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    label_columns: Sequence[str],
+    metadata_columns: Sequence[str],
+) -> None:
+    if not records:
+        return
+    for role, columns in (("Label", label_columns), ("Metadata", metadata_columns)):
+        for column in columns:
+            present = sum(1 for record in records if column in record)
+            if present == 0:
+                available = sorted({str(name) for record in records[:100] for name in record})
+                raise ValueError(
+                    f"{role} column {column!r} is not in any record. Available columns: {available}"
+                )
+            if present < len(records):
+                logger.warning(
+                    "%s column %r is absent from %s of %s records; those examples get None",
+                    role,
+                    column,
+                    len(records) - present,
+                    len(records),
+                )
+
+
+def _require_known_keys(requested: Iterable[str], known: set[str]) -> None:
+    missing = sorted(key for key in set(requested) if key not in known)
+    if missing:
+        shown = ", ".join(repr(key) for key in missing[:20])
+        more = f" and {len(missing) - 20} more" if len(missing) > 20 else ""
+        raise KeyError(f"Dataset.select keys match no example: {shown}{more}")
 
 
 def _format_record_prompt(record: Mapping[str, Any], prompt_column: str, prompt_template: Any | None) -> Any:
